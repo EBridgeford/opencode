@@ -320,6 +320,7 @@ pub(crate) fn reasoning_body<S: TimelineHost>(
     };
     let last_trim = std::cell::Cell::new(0.0_f32);
     let md = |i: usize, part: &ThoughtPart| {
+        if let Some(status) = crate::history::thought(s, p, part.body) { return status; }
         let style = outline::thought_markdown_style(p);
         // Finished thoughts skip per-paragraph word reveal; only a live streaming part fades
         // in newly arriving tokens, while the whole expanded section fades in at once below.

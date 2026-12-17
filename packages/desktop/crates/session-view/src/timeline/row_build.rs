@@ -8,6 +8,7 @@
 mod pending;
 mod stream_key;
 mod turn;
+pub(crate) use turn::fold_span;
 mod turn_text;
 pub(super) use stream_key::stack_turn_key;
 pub(super) use turn_text::scan_may_have_ui;

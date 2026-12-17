@@ -68,6 +68,7 @@ pub struct Projection {
 }
 
 impl Projection {
+    pub(crate) fn turns(&self) -> &[TurnMeta] { &self.turns }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn iter(&self) -> impl Iterator<Item = &RowSpec> { (0..self.len).filter_map(|i| self.get(i)) }
