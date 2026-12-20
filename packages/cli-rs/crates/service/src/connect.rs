@@ -2,6 +2,7 @@
 //! version replacement.
 
 use opencode_api::error::Error as ApiError;
+use opencode_api::generated::ServerConnectInput;
 use opencode_api::transport::Transport;
 use opencode_local::channel::Channels;
 use opencode_local::paths::Paths;
@@ -330,6 +331,49 @@ fn mismatch(env: &Env, endpoint: &Endpoint, version: &str, options: &Options) ->
     })
 }
 
+/// A pairing link from `opencode pair`, `<server>/auth/connect/<code>`, split into the server's origin and its
+/// single-use code.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PairLink {
+    pub server: String,
+    pub code: String,
+}
+
+/// Parses a pairing link: an http(s) URL without credentials, whose path is `/auth/connect/<code>` with a code of
+/// ASCII letters, digits, `-` or `_`. The query and fragment are ignored, and the origin is normalized (lowercased,
+/// default port dropped).
+pub fn pair_link(value: &str) -> Option<PairLink> {
+    let url = opencode_api::js::parse_url(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let code = url.path().strip_prefix("/auth/connect/")?.trim_end_matches('/');
+    (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .then(|| PairLink { server: url.origin().ascii_serialization(), code: code.to_owned() })
+}
+
+/// Redeems a pairing link's code for the session token its server issues. A used or expired code is refused.
+pub async fn redeem(transport: Arc<dyn Transport>, link: &PairLink) -> Result<String, Error> {
+    let endpoint = Endpoint::new(&link.server, None);
+    let client = endpoint
+        .client(transport)
+        .map_err(|error| connect_error(&endpoint, &error))?
+        .header("accept", "application/json");
+    let input = ServerConnectInput { code: link.code.clone() };
+    match tokio::time::timeout(SERVER_TIMEOUT, client.server_connect(&input)).await {
+        Ok(Ok(session)) => Ok(session.token),
+        Ok(Err(error)) if error.reason() == "UnauthorizedError" => {
+            Err(Error::new("That link has expired or was already used. Make a new one with `opencode pair`."))
+        }
+        Ok(Err(ApiError::Transport(cause))) => {
+            Err(Error::new(format!("Could not reach server at {}: {cause}", link.server)))
+        }
+        Ok(Err(error)) => Err(Error::new(format!("Server at {} refused the pairing link: {error}", link.server))),
+        // As `server_version`: the abort signal of the TypeScript client fails the fetch as a transport error.
+        Err(_) => Err(Error::new(format!("Could not reach server at {}: The operation timed out.", endpoint.url))),
+    }
+}
+
 async fn server_version(transport: Arc<dyn Transport>, endpoint: &Endpoint) -> Result<String, Error> {
     let client = endpoint.client(transport).map_err(|error| connect_error(endpoint, &error))?;
     match tokio::time::timeout(SERVER_TIMEOUT, client.server_info()).await {
@@ -650,5 +694,60 @@ mod tests {
         let err = resolve(server, &paths, &missing_ts(), &standalone).await.unwrap_err();
         assert_eq!(err.tag, None);
         assert!(err.message.starts_with("Failed to start standalone server: "), "{}", err.message);
+    }
+
+    #[test]
+    fn pair_link_splits_the_origin_and_the_code() {
+        let link = |server: &str, code: &str| Some(PairLink { server: server.to_owned(), code: code.to_owned() });
+        assert_eq!(pair_link("http://127.0.0.1:4096/auth/connect/abc_D-9"), link("http://127.0.0.1:4096", "abc_D-9"));
+        assert_eq!(pair_link("https://h:443/auth/connect/abc"), link("https://h", "abc"));
+        assert_eq!(pair_link("http://h/auth/connect/abc/"), link("http://h", "abc"));
+        assert_eq!(pair_link("http://h/auth/connect/abc//"), link("http://h", "abc"));
+        assert_eq!(pair_link("http://h/auth/connect/abc?x=1#y"), link("http://h", "abc"));
+        assert_eq!(pair_link("HTTPS://H.Example/auth/connect/abc"), link("https://h.example", "abc"));
+        assert_eq!(pair_link("http://127.0.0.1:4096"), None);
+        assert_eq!(pair_link("http://h/api"), None);
+    }
+
+    #[test]
+    fn pair_link_rejects_anything_that_is_not_a_pairing_link() {
+        for value in [
+            "http://h/auth/connect/",
+            "http://h/auth/connect/a/b",
+            "http://u:p@h/auth/connect/abc",
+            "http://h/auth/connect/a%20b",
+            "http://h/auth/connect/abc.def",
+            "ftp://h/auth/connect/abc",
+            "http://h/base/auth/connect/abc",
+        ] {
+            assert_eq!(pair_link(value), None, "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redeem_returns_the_token_and_names_the_failures() {
+        let link = PairLink { server: URL.to_owned(), code: "abc".to_owned() };
+        let connect = "http://127.0.0.1:4096/auth/connect/abc";
+        let server = Arc::new(Server::default().reply(connect, Reply::json(200, r#"{"token":"tok"}"#)));
+        assert_eq!(redeem(server.clone(), &link).await.unwrap(), "tok");
+        assert_eq!(server.requests(), vec![(connect.to_owned(), None)]);
+
+        let used = Server::default().reply(
+            connect,
+            Reply::json(401, r#"{"_tag":"UnauthorizedError","message":"Pairing link expired or already used"}"#),
+        );
+        let err = redeem(Arc::new(used), &link).await.unwrap_err();
+        assert_eq!(err.message, "That link has expired or was already used. Make a new one with `opencode pair`.");
+
+        let forbidden = Server::default()
+            .reply(connect, Reply::json(403, r#"{"_tag":"ForbiddenError","message":"Pairing is disabled"}"#));
+        let err = redeem(Arc::new(forbidden), &link).await.unwrap_err();
+        assert_eq!(
+            err.message,
+            "Server at http://127.0.0.1:4096 refused the pairing link: ForbiddenError: Pairing is disabled"
+        );
+
+        let err = redeem(Arc::new(Server::default()), &link).await.unwrap_err();
+        assert_eq!(err.message, "Could not reach server at http://127.0.0.1:4096: connection refused");
     }
 }

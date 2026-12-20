@@ -36,13 +36,20 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         .thread_name("opencode-tui")
         .build()?;
     let transport = Arc::new(Reqwest::default());
-    let env = Env::from_env();
+    // A pairing link from `opencode pair` connects to its server with the session token its code redeems for.
+    let (server, env) = match context.server.server.as_deref().and_then(connect::pair_link) {
+        Some(link) => {
+            let token = runtime.block_on(connect::redeem(transport.clone(), &link))?;
+            (Some(link.server), Env { password: Some(token), ..Env::from_env() })
+        }
+        None => (context.server.server.clone(), Env::from_env()),
+    };
     let connection = runtime.block_on(connect::resolve(
         transport.clone(),
         &paths,
         &env,
         &Options {
-            server: context.server.server.clone(),
+            server: server.clone(),
             standalone: context.server.standalone,
             client_version: crate::help::VERSION.to_owned(),
             standalone_fallback: false,
@@ -90,7 +97,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
             .unwrap_or(Route::Home),
     };
     // Managed and standalone servers run here; an explicit `--server` may be on another machine.
-    let local = context.server.server.is_none();
+    let local = server.is_none();
     let channels = Channels::from_env();
     let flags = std::env::var("OPENCODE_FLAGS").ok();
     // The `servers` flag: the saved servers the TUI stays connected to besides the launch server. Remembering a
@@ -108,13 +115,13 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
     })
     .flatten();
     if let Some(storage) = &storage
-        && let Some(url) = &context.server.server
+        && let Some(url) = &server
         && let Err(error) = servers::remember(storage, url, env.password.as_deref())
     {
         log::warn!("failed to remember server: {error}");
     }
     let saved = storage.as_ref().map_or_else(Vec::new, |storage| {
-        saved_servers(storage, &paths.state, &channels.storage, context.server.server.as_deref(), &transport)
+        saved_servers(storage, &paths.state, &channels.storage, server.as_deref(), &transport)
     });
     let tui_args = Args {
         version: crate::help::VERSION.to_owned(),
@@ -131,11 +138,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         no_plugins: args.no_plugins,
         flags,
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
-        storage_key: context
-            .server
-            .server
-            .as_deref()
-            .and_then(|server| storage_key(&paths.state, &channels.storage, server)),
+        storage_key: server.as_deref().and_then(|url| storage_key(&paths.state, &channels.storage, url)),
         ..Args::default()
     };
     let plugins = External { config_dir: paths.config.clone(), cwd: directory.clone() };
