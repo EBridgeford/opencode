@@ -4,11 +4,16 @@ use opencode_plugin::abi::v2::{Node, Place, Surface};
 use opencode_plugin::abi::{self, Click, Command, Justify, Layout, Placement, Span, Wrap};
 use opencode_plugin::slot;
 use serde_json::json;
+use unicode_width::UnicodeWidthStr;
 
 use super::kept;
 
+pub(crate) const ID: &str = "opencode.sidebar.footer";
+/// The setting that gives the active server's label, shown before the path when more than one server is listed.
+pub(crate) const SERVER_LABEL: &str = "servers.label";
+
 pub fn plugin() -> abi::Plugin {
-    abi::Plugin { id: "opencode.sidebar.footer", setup }
+    abi::Plugin { id: ID, setup }
 }
 
 const DISMISS: &str = "sidebar.footer.dismiss";
@@ -51,7 +56,12 @@ fn view(read: &dyn abi::Read, session: &str) -> Node {
         Some(branch) => format!("{directory}:{branch}"),
         None => directory,
     };
-    let path = Node::text([Span::new(crate::dialogs::open::truncate_file_path(&value, 38))])
+    let server = read
+        .setting(SERVER_LABEL)
+        .and_then(|label| label.as_str().map(|label| format!("{label} · ")))
+        .unwrap_or_default();
+    let path = crate::dialogs::open::truncate_file_path(&value, 38 - server.width() as i64);
+    let path = Node::text([Span::new(format!("{server}{path}"))])
         .fg("text.muted")
         .hover_fg("text.base")
         .wrap(Wrap::None)

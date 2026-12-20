@@ -1046,3 +1046,76 @@ fn an_address_that_is_not_http_is_refused() {
     assert!(kit.app.text().contains("Add server"), "{}", kit.app.text());
     assert_eq!(saved_count(&kit), 1);
 }
+
+/// Renames the launch server, which is saved, from the servers list, then closes the list.
+fn rename_launch(kit: &Kit, name: &str) {
+    kit.dispatch("servers.list");
+    kit.wait_for("Search servers");
+    kit.app.press("ctrl+r");
+    kit.wait_for("Rename server");
+    kit.app.type_text(name);
+    kit.app.press("return");
+    kit.wait_for_all(&["Search servers", name]);
+    kit.app.press("escape");
+}
+
+/// Renaming the current server relabels the home location, which keeps the directory after the new name. A saved
+/// server without a name is labelled by its address.
+#[test]
+fn renaming_the_current_server_relabels_the_home_location() {
+    let kit = mount_kit(Setup { launch_saved: true, flag: true, ..Setup::default() });
+    kit.wait_for("opencode.local · /alpha");
+    rename_launch(&kit, "Studio");
+    let screen = kit.wait_for("Studio · /alpha");
+    assert!(!screen.contains("opencode.local"), "{screen}");
+}
+
+/// Choosing another server's session makes it active, and the home location then shows its label.
+#[test]
+fn switching_to_another_server_shows_its_label_on_the_location() {
+    let kit =
+        mount_kit(Setup { hostname: Some("work-mbp"), beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.wait_for("work-mbp · /alpha");
+    kit.app.press("ctrl+o");
+    kit.wait_for("Team lab");
+    kit.app.type_text("Beta work");
+    kit.wait_gone("Alpha running");
+    kit.app.press("return");
+    kit.wait("the beta server never became active", || {
+        kit.tui.servers.active() == 1 && matches!(kit.tui.route().as_ref(), Route::Session { id } if id.0 == "ses_beta")
+    });
+    kit.tui.navigate(Route::Home);
+    kit.wait_for("Team lab · /beta");
+}
+
+/// The sidebar footer shows the active server's label before its path, and a rename updates it.
+#[test]
+fn the_sidebar_footer_shows_the_servers_label_and_a_rename_updates_it() {
+    let kit = mount_kit(Setup { launch_saved: true, beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.app.resize(170, 34);
+    kit.tui.navigate(support::session_route("ses_alpha"));
+    kit.wait_for("opencode.local · /alpha");
+    rename_launch(&kit, "Studio");
+    kit.wait_for("Studio · /alpha");
+}
+
+/// With one server listed, the home location keeps its directory alone, even with the `servers` flag on.
+#[test]
+fn one_server_shows_no_label_on_the_location() {
+    let alpha = Served::new(alpha_fake(Some("work-mbp")));
+    let deps = Deps { directory: ALPHA.into(), route: Route::Home, events: true, ..support::deps(Arc::new(alpha)) };
+    let args = Args { flags: Some("servers".to_owned()), ..Args::default() };
+    let h = support::mount_on(TestApp::new(100, 34), deps, args);
+    let screen = h.wait_for("/alpha");
+    assert!(screen.lines().any(|line| line.contains("/alpha") && !line.contains('·')), "{screen}");
+    assert!(!screen.contains("work-mbp"), "{screen}");
+}
+
+/// With the `servers` flag off, the home location keeps its directory alone even with a second server configured.
+#[test]
+fn flag_off_shows_no_label_on_the_location() {
+    let kit = mount_kit(Setup { hostname: Some("work-mbp"), beta_name: Some("Team lab"), ..Setup::default() });
+    let screen = kit.wait_for("/alpha");
+    assert!(screen.lines().any(|line| line.contains("/alpha") && !line.contains('·')), "{screen}");
+    assert!(!screen.contains("work-mbp"), "{screen}");
+}

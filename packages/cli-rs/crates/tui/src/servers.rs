@@ -336,6 +336,20 @@ fn checkout(tui: &Tui, server: usize, directory: String) {
     info(tui, server);
 }
 
+/// The active server's label, shown before the location when the `servers` flag is on and more than one server is
+/// listed.
+pub(crate) fn shown_label(tui: &Tui) -> Option<String> {
+    (enabled(tui) && tui.servers.ids().len() > 1).then(|| tui.servers.label(tui.servers.active()))
+}
+
+/// Repaints what shows the active server's label: the home location and the sidebar footer.
+fn relabel(tui: &Tui) {
+    crate::plugins::host::local_changed(tui);
+    if let Some(prompt) = tui.prompt.current.borrow().upgrade() {
+        prompt.refresh(tui);
+    }
+}
+
 /// Whether the `servers` flag is on.
 pub(crate) fn enabled(tui: &Tui) -> bool {
     opencode_local::flag::enabled(
@@ -358,6 +372,7 @@ fn info(tui: &Tui, server: usize) {
                 *slot.version.borrow_mut() = Some(info.version);
                 *slot.hostname.borrow_mut() = info.hostname.filter(|name| !name.is_empty());
                 changed();
+                relabel(&tui);
             }
             Err(error) => log::debug!("failed to read the server's info: {}", error.error_message()),
         }),
@@ -436,6 +451,7 @@ pub(crate) fn switch(tui: &Tui, server: usize, route: Route) {
         crate::features::overlays::connection_changed(tui, &watch.borrow());
     }
     crate::plugins::host::sync_server_plugins(tui);
+    relabel(tui);
     tui.navigate(route);
 }
 
@@ -451,6 +467,7 @@ pub(crate) fn rename(tui: &Tui, server: usize, name: Option<String>) {
         move |tui| {
             *tui.servers.slot(server).name.borrow_mut() = name;
             changed();
+            relabel(tui);
         },
     );
 }
@@ -468,6 +485,7 @@ pub(crate) fn remove(tui: &Tui, server: usize) {
     slot.attempt.set(slot.attempt.get() + 1);
     *slot.connection.borrow_mut() = None;
     changed();
+    relabel(tui);
     write(tui, move || opencode_local::servers::remove(&storage, &url), |_| {});
 }
 
@@ -666,5 +684,6 @@ fn append(tui: &Tui, url: String, client: Client, name: Option<String>) -> usize
     });
     resolve(tui, server);
     changed();
+    relabel(tui);
     server
 }

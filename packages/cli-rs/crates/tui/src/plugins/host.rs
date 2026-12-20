@@ -1154,6 +1154,14 @@ impl abi::Read for Reader<'_> {
         if name == CONTEXT_RING {
             return Some(crate::frame::ring::context_ring(self.tui));
         }
+        // The active server's label, which the sidebar footer shows before its path while more than one server is
+        // listed. Only the sidebar footer gets it.
+        if name == super::sidebar_footer::SERVER_LABEL {
+            if self.built_in != Some(super::sidebar_footer::ID) {
+                return None;
+            }
+            return crate::servers::shown_label(self.tui).map(Value::String);
+        }
         // The id of the ring's image at a percent in a colour, `session.context_ring.image.<percent>.<#rrggbbaa>`,
         // which the host sends to the terminal for its Unicode placeholder. Only the built-in footer gets it: the read
         // sends image data, which no other plugin may make the host do.

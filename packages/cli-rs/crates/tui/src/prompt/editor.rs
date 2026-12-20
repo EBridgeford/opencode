@@ -17,6 +17,7 @@ use opencode_tui_ui::motion::{ScannerOptions, ScannerStyle, Spinner, SpinnerColo
 use opentui::input::Keymap;
 use std::cell::OnceCell;
 use std::path::PathBuf;
+use unicode_width::UnicodeWidthStr;
 
 use super::autocomplete::{self, Autocomplete, parts};
 use super::draft::{Draft, Drafts};
@@ -934,8 +935,12 @@ impl Inner {
                 None => directory,
             };
             let color = if self.hovered.get() { theme.text.base } else { theme.text.muted };
-            let label = crate::dialogs::open::truncate_file_path(&label, i64::from(self.location_width.get()));
-            vec![label.fg(color)]
+            let server = crate::servers::shown_label(tui).map_or(String::new(), |label| format!("{label} · "));
+            let path = crate::dialogs::open::truncate_file_path(
+                &label,
+                i64::from(self.location_width.get()) - server.width() as i64,
+            );
+            vec![format!("{server}{path}").fg(color)]
         };
         self.footer.set_text(footer);
         // The file label, highlighted until the selection is sent.

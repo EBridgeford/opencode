@@ -22,6 +22,8 @@ The All tab lists every server's sessions, attention first then most recent, the
 showing its server's label. A server tab with no sessions shows a placeholder row for a server that is connecting,
 offline or signed out (401 or 403, not retried). Choosing another server's session or project switches to that server
 in place. With no other saved server the dialog is unchanged.
+While more than one server is listed, the home location line and the session sidebar footer start with the current
+server's label and " · ", as in `Laptop · ~/code/website:main`; only the path is shortened to fit.
 
 **Reason.** Desktop already works with several servers; this brings the same to the native TUI. It stays behind the
 flag, so the TypeScript TUI's single-server behavior is the default until it is ready.
