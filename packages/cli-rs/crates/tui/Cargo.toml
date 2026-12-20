@@ -16,6 +16,7 @@ opencode-local.workspace = true
 opencode-tui-ui.workspace = true
 opencode-store.workspace = true
 opencode-plugin.workspace = true
+opencode-service.workspace = true
 opencode-drive.workspace = true
 opencode-util = { workspace = true, features = ["ring"] }
 base64.workspace = true

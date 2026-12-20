@@ -5,11 +5,13 @@
 
 use std::cell::OnceCell;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use opencode_api::client::{Auth, Client};
 use opencode_api::error::Error;
 use opencode_api::events::{self, Connection};
 use opencode_api::generated::LocationGetInput;
+use opencode_api::transport::Transport;
 use opencode_store::{Data, Dirty, Options};
 
 use crate::local::Local;
@@ -43,7 +45,7 @@ pub enum Status {
 }
 
 pub struct Servers {
-    slots: Box<[Slot]>,
+    slots: Chain,
     active: Cell<usize>,
     /// Whether the servers open their event streams, as `connect` was told.
     events: Cell<bool>,
@@ -98,6 +100,38 @@ impl Slot {
     }
 }
 
+/// The slots in the order they were added. A slot is never moved or dropped: each node is boxed, and `push` links the
+/// new one through the last node's `OnceCell`, so a `&Slot` taken before a push stays valid while the chain grows.
+struct Chain {
+    slot: Slot,
+    next: OnceCell<Box<Chain>>,
+}
+
+impl Chain {
+    fn new(slot: Slot) -> Self {
+        Self { slot, next: OnceCell::new() }
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = &Chain> {
+        std::iter::successors(Some(self), |&chain| chain.next.get().map(Box::as_ref))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Slot> {
+        self.nodes().map(|chain| &chain.slot)
+    }
+
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// Appends `slot` after the last one and returns its index.
+    fn push(&self, slot: Slot) -> usize {
+        let (index, last) = self.nodes().enumerate().last().expect("a chain has a first slot");
+        assert!(last.next.set(Box::new(Chain::new(slot))).is_ok(), "the last slot has no next");
+        index + 1
+    }
+}
+
 struct Checkout {
     data: Data,
     directory: String,
@@ -122,9 +156,10 @@ impl<T> Deref for Active<T> {
 impl Servers {
     /// The server the TUI starts on, active, with its store, directory and selections, then `others`.
     pub(crate) fn new(launch: Server, data: Data, directory: String, others: Vec<Server>) -> Rc<Self> {
-        let slots = std::iter::once(Slot::new(launch, Some(Checkout { data, directory, local: OnceCell::new() })))
-            .chain(others.into_iter().map(|server| Slot::new(server, None)))
-            .collect();
+        let slots = Chain::new(Slot::new(launch, Some(Checkout { data, directory, local: OnceCell::new() })));
+        others.into_iter().for_each(|server| {
+            slots.push(Slot::new(server, None));
+        });
         Rc::new(Self { slots, active: Cell::new(0), events: Cell::new(false) })
     }
 
@@ -146,7 +181,16 @@ impl Servers {
 
     /// The servers that are not removed, in order.
     pub(crate) fn ids(&self) -> Vec<usize> {
-        (0..self.slots.len()).filter(|&server| !self.slots[server].removed.get()).collect()
+        self.slots.iter().enumerate().filter(|(_, slot)| !slot.removed.get()).map(|(server, _)| server).collect()
+    }
+
+    fn slot(&self, server: usize) -> &Slot {
+        self.slots.iter().nth(server).expect("every server has a slot")
+    }
+
+    /// Appends `server` as the last slot and returns its index.
+    fn append(&self, server: Server) -> usize {
+        self.slots.push(Slot::new(server, None))
     }
 
     pub fn active(&self) -> usize {
@@ -155,7 +199,7 @@ impl Servers {
 
     /// What the TUI calls `server`: its display name, else the hostname of the unsaved local service, else its address.
     pub(crate) fn label(&self, server: usize) -> String {
-        let slot = &self.slots[server];
+        let slot = self.slot(server);
         if let Some(name) = slot.name.borrow().clone() {
             return name;
         }
@@ -167,7 +211,7 @@ impl Servers {
 
     /// The address of `server` as its row shows it: "This computer" for the unsaved local service.
     pub(crate) fn address(&self, server: usize) -> String {
-        let slot = &self.slots[server];
+        let slot = self.slot(server);
         match slot.unsaved_local() {
             true => "This computer".to_owned(),
             false => slot.address.clone(),
@@ -175,47 +219,47 @@ impl Servers {
     }
 
     pub(crate) fn saved(&self, server: usize) -> bool {
-        self.slots[server].saved.is_some()
+        self.slot(server).saved.is_some()
     }
 
     pub(crate) fn version(&self, server: usize) -> Option<String> {
-        self.slots[server].version.borrow().clone()
+        self.slot(server).version.borrow().clone()
     }
 
     pub fn status(&self, server: usize) -> Status {
-        self.slots[server].status.borrow().clone()
+        self.slot(server).status.borrow().clone()
     }
 
     pub(crate) fn client(&self, server: usize) -> Client {
-        self.slots[server].client.borrow().clone()
+        self.slot(server).client.borrow().clone()
     }
 
     /// The store of `server`, once its directory is known.
     pub(crate) fn store(&self, server: usize) -> Option<&Data> {
-        self.slots[server].checkout.get().map(|checkout| &checkout.data)
+        self.slot(server).checkout.get().map(|checkout| &checkout.data)
     }
 
     /// Whether the active server runs on this machine, so its paths are this machine's.
     pub(crate) fn local(&self) -> bool {
-        self.slots[self.active()].local
+        self.slot(self.active()).local
     }
 
     /// The active server's `Storage::with_server` key.
     pub(crate) fn storage_key(&self) -> Option<String> {
-        self.slots[self.active()].storage_key.clone()
+        self.slot(self.active()).storage_key.clone()
     }
 
     /// The active server's event connection while it is open.
     pub(crate) fn connection_watch(&self) -> Option<tokio::sync::watch::Receiver<events::State>> {
-        self.slots[self.active()].connection.borrow().as_ref().map(Connection::watch)
+        self.slot(self.active()).connection.borrow().as_ref().map(Connection::watch)
     }
 
     pub(crate) fn set_connection(&self, server: usize, connection: Connection) {
-        *self.slots[server].connection.borrow_mut() = Some(connection);
+        *self.slot(server).connection.borrow_mut() = Some(connection);
     }
 
     fn checkout(&self, server: usize) -> &Checkout {
-        self.slots[server].checkout.get().expect("the active server is checked out")
+        self.slot(server).checkout.get().expect("the active server is checked out")
     }
 }
 
@@ -235,7 +279,7 @@ pub(crate) fn connect(tui: &Tui, events: bool) {
 /// Reads the server's directory, again after a failure, except a 401 or 403. A read or timer that is no longer the
 /// latest one for its server does nothing.
 fn resolve(tui: &Tui, server: usize) {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     let attempt = slot.attempt.get() + 1;
     slot.attempt.set(attempt);
     let client = slot.client.borrow().clone();
@@ -245,7 +289,7 @@ fn resolve(tui: &Tui, server: usize) {
             if !current(&tui, server, attempt) {
                 return;
             }
-            let slot = &tui.servers.slots[server];
+            let slot = tui.servers.slot(server);
             match result {
                 Ok(info) => checkout(&tui, server, info.directory.0),
                 Err(error) if signed_out(&error) => *slot.status.borrow_mut() = Status::SignedOut,
@@ -267,12 +311,12 @@ fn resolve(tui: &Tui, server: usize) {
 /// Whether a read that started as `attempt` still decides `server`: it is the latest read, the server is not removed,
 /// and it is not checked out yet.
 fn current(tui: &Tui, server: usize, attempt: u32) -> bool {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     !slot.removed.get() && slot.attempt.get() == attempt && slot.checkout.get().is_none()
 }
 
 fn checkout(tui: &Tui, server: usize, directory: String) {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     let data = crate::app::store(
         &tui.app,
         server,
@@ -310,7 +354,7 @@ fn info(tui: &Tui, server: usize) {
         async move { client.server_info().await },
         bind!(tui, |tui, _, result| match result {
             Ok(info) => {
-                let slot = &tui.servers.slots[server];
+                let slot = tui.servers.slot(server);
                 *slot.version.borrow_mut() = Some(info.version);
                 *slot.hostname.borrow_mut() = info.hostname.filter(|name| !name.is_empty());
                 changed();
@@ -337,7 +381,7 @@ pub(crate) fn status_changed(tui: &Tui, server: usize, state: &events::State) {
         _ if state.error.is_some() => Status::Offline,
         _ => Status::Connecting,
     };
-    *tui.servers.slots[server].status.borrow_mut() = status;
+    *tui.servers.slot(server).status.borrow_mut() = status;
     if server == tui.servers.active() {
         crate::features::overlays::connection_changed(tui, state);
         return;
@@ -347,11 +391,11 @@ pub(crate) fn status_changed(tui: &Tui, server: usize, state: &events::State) {
 
 /// A parked server's store changed: its changes are taken, so its sweep can free them, and the open dialog shows them.
 pub(crate) fn parked_changed(tui: &Tui, server: usize) {
-    if tui.servers.slots[server].due.replace(true) {
+    if tui.servers.slot(server).due.replace(true) {
         return;
     }
     tui.app.defer(bind!(tui, |tui, _| {
-        let slot = &tui.servers.slots[server];
+        let slot = tui.servers.slot(server);
         slot.due.set(false);
         if server == tui.servers.active() {
             return;
@@ -367,7 +411,7 @@ pub(crate) fn switch(tui: &Tui, server: usize, route: Route) {
     if server == tui.servers.active() {
         return tui.navigate(route);
     }
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     let Some(checkout) = slot.checkout.get() else {
         tui.toasts.show(ToastOptions::new(Variant::Error, format!("{} is not connected", tui.servers.label(server))));
         return;
@@ -397,7 +441,7 @@ pub(crate) fn switch(tui: &Tui, server: usize, route: Route) {
 
 /// Sets the display name of a saved server; a blank name clears it. The name changes once its record is written.
 pub(crate) fn rename(tui: &Tui, server: usize, name: Option<String>) {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     let (Some(url), Some(storage)) = (slot.saved.clone(), tui.storage()) else { return };
     let name = name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
     let written = name.clone();
@@ -405,7 +449,7 @@ pub(crate) fn rename(tui: &Tui, server: usize, name: Option<String>) {
         tui,
         move || opencode_local::servers::rename(&storage, &url, written.as_deref()),
         move |tui| {
-            *tui.servers.slots[server].name.borrow_mut() = name;
+            *tui.servers.slot(server).name.borrow_mut() = name;
             changed();
         },
     );
@@ -415,7 +459,7 @@ pub(crate) fn rename(tui: &Tui, server: usize, name: Option<String>) {
 /// kept, but its connection stops and every list skips it. Then its record is deleted; if that write fails, the error
 /// is shown and the record stays on disk, so the server comes back on the next launch.
 pub(crate) fn remove(tui: &Tui, server: usize) {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     let (Some(url), Some(storage)) = (slot.saved.clone(), tui.storage()) else { return };
     if server == tui.servers.active() || slot.removed.get() {
         return;
@@ -429,7 +473,7 @@ pub(crate) fn remove(tui: &Tui, server: usize) {
 
 /// Tries a parked server again: its directory read when it has none yet, else its connection again.
 pub(crate) fn retry(tui: &Tui, server: usize) {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     *slot.status.borrow_mut() = Status::Connecting;
     match slot.checkout.get() {
         Some(checkout) => crate::app::connect(tui, server, &checkout.data),
@@ -440,7 +484,7 @@ pub(crate) fn retry(tui: &Tui, server: usize) {
 
 /// Signs in to a saved server that answered 401 or 403: its password is written, then it connects with it.
 pub(crate) fn sign_in(tui: &Tui, server: usize, password: String) {
-    let slot = &tui.servers.slots[server];
+    let slot = tui.servers.slot(server);
     let signed_out = matches!(*slot.status.borrow(), Status::SignedOut);
     let (Some(url), Some(storage)) = (slot.saved.clone(), tui.storage()) else { return };
     if !signed_out || slot.removed.get() {
@@ -451,7 +495,7 @@ pub(crate) fn sign_in(tui: &Tui, server: usize, password: String) {
         tui,
         move || opencode_local::servers::remember(&storage, &url, Some(password.as_str())),
         move |tui| {
-            let slot = &tui.servers.slots[server];
+            let slot = tui.servers.slot(server);
             if slot.removed.get() {
                 return;
             }
@@ -479,4 +523,148 @@ fn write<E: std::fmt::Display + Send + 'static>(
         },
         move |tui, ()| done(tui),
     );
+}
+
+/// An address the add form accepted: a server's normalized URL, or a pairing link to redeem.
+#[derive(Clone)]
+pub(crate) enum Address {
+    Url(String),
+    Link(opencode_service::connect::PairLink),
+}
+
+/// Checks what the add form's address prompt got: a pairing link, or an http(s) address that no live server has.
+/// Err is the message to show.
+pub(crate) fn check_address(tui: &Tui, input: &str) -> Result<Address, String> {
+    if let Some(link) = opencode_service::connect::pair_link(input.trim()) {
+        check_unused(tui, &link.server)?;
+        return Ok(Address::Link(link));
+    }
+    let url = web_url(input).ok_or_else(|| "Enter a valid HTTP or HTTPS server address.".to_owned())?;
+    check_unused(tui, &url)?;
+    Ok(Address::Url(url))
+}
+
+/// The normalized URL of an http(s) address without credentials or a query. A scheme other than http(s) is refused
+/// before normalizing, which would otherwise read `ftp://host` as `http://ftp://host`.
+fn web_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let other_scheme = trimmed
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https"));
+    if other_scheme {
+        return None;
+    }
+    let url = opencode_api::js::parse_url(&opencode_local::servers::normalize(trimmed)?).ok()?;
+    let plain = matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none();
+    plain.then(|| opencode_local::servers::normalize(url.as_str())).flatten()
+}
+
+fn check_unused(tui: &Tui, url: &str) -> Result<(), String> {
+    let Some(server) = existing(tui, url) else { return Ok(()) };
+    Err(format!("{} is already in your servers", tui.servers.label(server)))
+}
+
+/// The live server whose normalized URL is `url`'s.
+fn existing(tui: &Tui, url: &str) -> Option<usize> {
+    let url = opencode_local::servers::normalize(url)?;
+    tui.servers.ids().into_iter().find(|&server| {
+        let client = tui.servers.client(server);
+        opencode_local::servers::normalize(client.base_url().as_str()).as_deref() == Some(url.as_str())
+    })
+}
+
+/// Probes the server, then saves and connects it; `done` gets its slot or the message to show. Nothing is saved unless
+/// the probe answers, and a failure leaves the prompt open so it can be retried. The duplicate check runs again on the UI
+/// thread after the probe, so a live server with the URL is selected and nothing is written.
+pub(crate) fn add(
+    tui: &Tui,
+    address: Address,
+    name: Option<String>,
+    password: Option<String>,
+    done: impl FnOnce(&Tui, Result<usize, String>) + 'static,
+) {
+    let Some(storage) = tui.storage() else { return done(tui, Err("Could not save the server".to_owned())) };
+    let name = name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
+    let transport = tui.servers.client(0).transport().clone();
+    tui.app.spawn(
+        probe(transport, address, password),
+        bind!(tui, |tui, _, result: Result<(String, Option<String>, Client), String>| {
+            let (url, password, client) = match result {
+                Ok(probed) => probed,
+                Err(message) => return done(&tui, Err(message)),
+            };
+            if let Some(server) = existing(&tui, &url) {
+                return done(&tui, Ok(server));
+            }
+            let (saved, written) = (url.clone(), name.clone());
+            tui.app.spawn(
+                async move {
+                    tokio::task::spawn_blocking(move || -> Result<(), opencode_local::storage::Error> {
+                        opencode_local::servers::remember(&storage, &saved, password.as_deref())?;
+                        written.map_or(Ok(()), |name| opencode_local::servers::rename(&storage, &saved, Some(&name)))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())
+                },
+                bind!(tui, |tui, _, result: Result<(), String>| match result {
+                    Ok(()) => done(&tui, Ok(append(&tui, url, client, name))),
+                    Err(message) => done(&tui, Err(message)),
+                }),
+            );
+        }),
+    );
+}
+
+/// Redeems a pairing link for its token, or takes the URL with its password, then checks that the server answers with
+/// them. Ok is the URL, its password and the client that reached it.
+async fn probe(
+    transport: Arc<dyn Transport>,
+    address: Address,
+    password: Option<String>,
+) -> Result<(String, Option<String>, Client), String> {
+    let (url, password) = match address {
+        Address::Url(url) => (url, password),
+        Address::Link(link) => {
+            let token =
+                opencode_service::connect::redeem(transport.clone(), &link).await.map_err(|error| error.to_string())?;
+            (link.server, Some(token))
+        }
+    };
+    let client = Client::with_transport(&url, transport).map_err(|error| error.to_string())?;
+    let client = match &password {
+        Some(password) => client.auth(Auth::password(password)),
+        None => client,
+    };
+    match tokio::time::timeout(opencode_service::connect::SERVER_TIMEOUT, client.server_info()).await {
+        Ok(Ok(_)) => Ok((url, password, client)),
+        Ok(Err(error)) if signed_out(&error) => {
+            Err("Authentication failed. Check the password or paste a new pairing link.".to_owned())
+        }
+        _ => Err("Could not connect to server".to_owned()),
+    }
+}
+
+/// Appends the saved server once its record is written, unless a live server has its URL already: then that one.
+fn append(tui: &Tui, url: String, client: Client, name: Option<String>) -> usize {
+    if let Some(server) = existing(tui, &url) {
+        return server;
+    }
+    let storage_key =
+        tui.state_dir().and_then(|state| opencode_service::connect::storage_key(&state, tui.flag_channel(), &url));
+    let server = tui.servers.append(Server {
+        address: opencode_local::servers::address(&url).to_owned(),
+        saved: Some(url),
+        name,
+        client,
+        storage_key,
+        local: false,
+    });
+    resolve(tui, server);
+    changed();
+    server
 }

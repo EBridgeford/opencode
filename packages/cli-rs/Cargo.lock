@@ -1377,6 +1377,7 @@ dependencies = [
  "opencode-parity",
  "opencode-plugin",
  "opencode-plugin-abi",
+ "opencode-service",
  "opencode-store",
  "opencode-tui-ui",
  "opencode-util",

@@ -4,11 +4,11 @@
 use opencode_api::error::Error as ApiError;
 use opencode_api::generated::ServerConnectInput;
 use opencode_api::transport::Transport;
-use opencode_local::channel::Channels;
+use opencode_local::channel::{self, Channels};
 use opencode_local::paths::Paths;
 use opencode_local::registration;
 use opencode_local::service_config::{self, ServiceConfig};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -331,9 +331,21 @@ fn mismatch(env: &Env, endpoint: &Endpoint, version: &str, options: &Options) ->
     })
 }
 
+/// `ServiceConfig.storageKey`: the key that stores an explicit server's tabs apart, by its origin and base path. The
+/// registered service (`dev:live` too) has none, so it shares the managed TUI's layout.
+pub fn storage_key(state: &Path, channel: &str, server: &str) -> Option<String> {
+    let url = opencode_api::js::parse_url(server).ok()?;
+    let address = url.origin().ascii_serialization() + url.path().trim_end_matches('/');
+    let registered = registration::read(&state.join(channel::filename(channel)));
+    if registered.is_some_and(|registered| registered.url.trim_end_matches('/') == address) {
+        return None;
+    }
+    Some(opencode_util::hash::sha256_hex(address.as_bytes()))
+}
+
 /// A pairing link from `opencode pair`, `<server>/auth/connect/<code>`, split into the server's origin and its
 /// single-use code.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairLink {
     pub server: String,
     pub code: String,
@@ -417,6 +429,7 @@ async fn start_standalone(env: &Env) -> Result<Connection, Error> {
 mod tests {
     use super::*;
     use crate::testing::{Reply, Server};
+    use serde_json::json;
     use std::ffi::OsString;
     use std::path::Path;
 
@@ -749,5 +762,21 @@ mod tests {
 
         let err = redeem(Arc::new(Server::default()), &link).await.unwrap_err();
         assert_eq!(err.message, "Could not reach server at http://127.0.0.1:4096: connection refused");
+    }
+
+    // An explicit server keeps its own layout, by origin and base path, unless it is the registered service.
+    #[test]
+    fn storage_key_separates_explicit_servers_but_not_the_service() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let local = "http://127.0.0.1:49374";
+        std::fs::write(state.path().join("service.json"), json!({ "url": local, "pid": 1 }).to_string()).unwrap();
+        let key = |server: &str| super::storage_key(state.path(), "dev", server);
+        assert_eq!(key(&format!("{local}/")), None);
+        let first = key("https://EXAMPLE.com:443/first/");
+        // `Hash.sha256(url.origin + pathname)` as TypeScript names the file.
+        assert_eq!(first, Some(opencode_util::hash::sha256_hex(b"https://example.com/first")));
+        assert_eq!(key("https://example.com/first"), first);
+        assert_ne!(key("https://example.com/second"), first);
+        assert!(key("http://127.0.0.1:5000").is_some());
     }
 }

@@ -1,6 +1,6 @@
 //! Several connected servers: the open dialog shows a tab per server, and opening one switches to its server.
 
-use crate::support::{self, Fake, Harness, Log, deref_harness};
+use crate::support::{self, Fake, Harness, Log, Reply, Seen, deref_harness};
 
 use std::fs;
 use std::sync::Arc;
@@ -31,6 +31,18 @@ fn fake(
     ready: Arc<AtomicBool>,
     hostname: Option<&'static str>,
 ) -> Fake {
+    Fake::new(route(sessions, running, directory, signed_out, ready, hostname))
+}
+
+/// The routes of [`fake`], as the handler of a [`Fake`] or of a server that guards them.
+fn route(
+    sessions: &[(&'static str, &'static str)],
+    running: &[&'static str],
+    directory: &'static str,
+    signed_out: bool,
+    ready: Arc<AtomicBool>,
+    hostname: Option<&'static str>,
+) -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
     let project = format!("proj_{}", &directory[1..]);
     // Each session is updated at its own time, so the order of the rows does not depend on the store's order of ties.
     let sessions: Vec<Value> = sessions
@@ -49,7 +61,7 @@ fn fake(
         .collect();
     let active: serde_json::Map<String, Value> =
         running.iter().map(|id| ((*id).to_owned(), json!({ "type": "running" }))).collect();
-    Fake::new(move |seen| {
+    move |seen: &Seen| {
         let path = seen.path.as_str();
         let authorized =
             seen.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == BETA_AUTH);
@@ -95,7 +107,7 @@ fn fake(
             }
             _ => support::base(seen, directory),
         }
-    })
+    }
 }
 
 /// A [`Fake`] with the event stream a live server has. The server's status and its busy sessions come from that
@@ -473,6 +485,17 @@ const LAUNCH_URL: &str = "http://opencode.local";
 const BETA_URL: &str = "http://beta.local:1";
 /// The `Authorization` header of the password `hunter2`, which beta accepts while it is signed out.
 const BETA_AUTH: &str = "Basic b3BlbmNvZGU6aHVudGVyMg==";
+/// Gamma, a server behind the password `hunter2`, which the add flow saves.
+const GAMMA_URL: &str = "http://gamma.local:1";
+/// A server that is not reachable: no transport answers its host.
+const DOWN_URL: &str = "http://down.local:1";
+/// A server that pairs: its link's code is redeemed for `PAIR_TOKEN`, which is its password from then on.
+const PAIR_URL: &str = "http://pair.local:1";
+const PAIR_LINK: &str = "http://pair.local:1/auth/connect/ABC123";
+const PAIR_CONNECT: &str = "/auth/connect/ABC123";
+const PAIR_TOKEN: &str = "pairtoken";
+/// The `Authorization` header of `opencode:pairtoken`.
+const PAIR_AUTH: &str = "Basic b3BlbmNvZGU6cGFpcnRva2Vu";
 
 /// What a test's servers look like. Beta is always a saved server; the launch server is unsaved unless `launch_saved`.
 #[derive(Default)]
@@ -517,7 +540,13 @@ fn mount_kit(setup: Setup) -> Kit {
     let ready = Arc::new(AtomicBool::new(!setup.beta_offline));
     let alpha = Served::new(alpha_fake(setup.hostname));
     let beta = Served::new(beta_fake(setup.beta_signed_out, Arc::clone(&ready)));
-    let beta_client = Client::with_transport(BETA_URL, Arc::new(beta)).unwrap();
+    let hosts: Arc<dyn Transport> = Arc::new(Hosts(vec![
+        host("opencode.local", alpha),
+        host("beta.local", beta),
+        host("gamma.local", gamma()),
+        host("pair.local", paired()),
+    ]));
+    let beta_client = Client::with_transport(BETA_URL, Arc::clone(&hosts)).unwrap();
     let deps = Deps {
         directory: ALPHA.into(),
         route: Route::Home,
@@ -531,7 +560,7 @@ fn mount_kit(setup: Setup) -> Kit {
             storage_key: Some("beta".into()),
             local: false,
         }],
-        ..support::deps(Arc::new(alpha))
+        ..support::deps(hosts)
     };
     let saved = setup.launch_saved.then(|| Saved { url: LAUNCH_URL.into(), password: None, display_name: None });
     // The launch server is this computer's service, which is what makes it unsaved local.
@@ -823,4 +852,197 @@ fn the_active_tab_keeps_its_full_label() {
     h.app.press("alt+6");
     let (_, _, name) = FLEET[3];
     h.wait("the cache tab never showed its full label", || tab_row(&h.app.text()).contains(name));
+}
+
+/// Routes each request by the host it names, as the network does, so one transport reaches every server. A host that no
+/// server has refuses the connection.
+struct Hosts(Vec<(&'static str, Box<dyn Transport>)>);
+
+fn host(name: &'static str, transport: impl Transport + 'static) -> (&'static str, Box<dyn Transport>) {
+    (name, Box::new(transport))
+}
+
+impl Transport for Hosts {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+        let name = request.url.host_str().unwrap_or_default().to_owned();
+        match self.0.iter().find(|(host, _)| *host == name) {
+            Some((_, transport)) => transport.send(request),
+            None => Box::pin(async move { Err(format!("connection refused by {name}")) }),
+        }
+    }
+}
+
+/// `open` answers the requests that carry `auth`; the rest get 401.
+fn guard(
+    auth: &'static str,
+    open: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+) -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
+    move |seen: &Seen| {
+        let authorized =
+            seen.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == auth);
+        match authorized {
+            true => open(seen),
+            false => (401, json!({})),
+        }
+    }
+}
+
+/// Gamma: a server behind the password `hunter2`, with one idle session.
+fn gamma() -> Served {
+    let open = route(&[("ses_gamma", "Gamma work")], &[], "/gamma", false, Arc::new(AtomicBool::new(true)), None);
+    Served::new(Fake::new(guard(BETA_AUTH, open)))
+}
+
+/// Pair: a server whose pairing code is redeemed for `PAIR_TOKEN`, which it then takes as the password.
+fn paired() -> Served {
+    let open = guard(
+        PAIR_AUTH,
+        route(&[("ses_pair", "Paired work")], &[], "/pair", false, Arc::new(AtomicBool::new(true)), None),
+    );
+    Served::new(Fake::new(move |seen: &Seen| match seen.path == PAIR_CONNECT {
+        true => (200, json!({ "token": PAIR_TOKEN })),
+        false => open(seen),
+    }))
+}
+
+/// Opens the add form from the servers list, with its address prompt up.
+fn open_add(kit: &Kit) {
+    kit.dispatch("servers.list");
+    kit.wait_for("Search servers");
+    kit.app.press("ctrl+a");
+    kit.wait_for("Add server");
+}
+
+/// Types `value` into the prompt on screen, when it is not blank, and presses Enter.
+fn answer(kit: &Kit, value: &str) {
+    if !value.is_empty() {
+        kit.app.type_text(value);
+    }
+    kit.app.press("return");
+}
+
+/// Adds an address through its prompts: the address, then the name and the password, which are optional.
+fn add_url(kit: &Kit, address: &str, name: &str, password: &str) {
+    open_add(kit);
+    answer(kit, address);
+    kit.wait_for("Server name (optional)");
+    answer(kit, name);
+    kit.wait_for("Password (optional)");
+    answer(kit, password);
+}
+
+/// The number of saved servers in `servers.json`.
+fn saved_count(kit: &Kit) -> usize {
+    kit.saved_file()["list"].as_array().unwrap().len()
+}
+
+/// A name given while adding is the server's display name: its row shows it, and its record saves it.
+#[test]
+fn adding_a_server_with_a_name_shows_and_saves_the_name() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    add_url(&kit, GAMMA_URL, "Gamma lab", "hunter2");
+    kit.wait_for_all(&["Search servers", "Gamma lab"]);
+    assert_eq!(
+        kit.record(GAMMA_URL),
+        Some(json!({
+            "type": "http",
+            "http": { "url": GAMMA_URL, "password": "hunter2" },
+            "displayName": "Gamma lab",
+        }))
+    );
+}
+
+/// A pairing link saves the token its code redeems for as the password, and asks for no password.
+#[test]
+fn a_pairing_link_saves_its_token_and_asks_for_no_password() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    open_add(&kit);
+    answer(&kit, PAIR_LINK);
+    kit.wait_for("Server name (optional)");
+    answer(&kit, "");
+    kit.wait_for_all(&["Search servers", "pair.local:1"]);
+    assert!(!kit.app.text().contains("Password (optional)"), "{}", kit.app.text());
+    assert_eq!(
+        kit.record(PAIR_URL),
+        Some(json!({ "type": "http", "http": { "url": PAIR_URL, "password": PAIR_TOKEN } }))
+    );
+}
+
+/// An address that a server in the list already has is refused at the address prompt, which stays open. The launch
+/// server's address is refused the same way, under the label the list shows for it. Nothing is saved.
+#[test]
+fn an_address_already_in_the_list_is_refused() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    open_add(&kit);
+    answer(&kit, BETA_URL);
+    kit.wait_for("beta.local:1 is already in your servers");
+    assert!(kit.app.text().contains("Add server"), "{}", kit.app.text());
+    for _ in 0..BETA_URL.len() {
+        kit.app.press("backspace");
+    }
+    answer(&kit, LAUNCH_URL);
+    kit.wait_for("This computer is already in your servers");
+    assert!(kit.app.text().contains("Add server"), "{}", kit.app.text());
+    assert_eq!(saved_count(&kit), 1);
+}
+
+/// A wrong password is refused and nothing is saved. The prompt stays open, so the right password can be tried.
+#[test]
+fn a_wrong_password_is_refused_and_the_right_one_can_be_retried() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    add_url(&kit, GAMMA_URL, "", "nope");
+    kit.wait_for_all(&["Authentication failed.", "a new pairing link."]);
+    assert!(kit.record(GAMMA_URL).is_none(), "a refused server was saved");
+    assert!(kit.app.text().contains("Password"), "{}", kit.app.text());
+    for _ in 0..16 {
+        kit.app.press("backspace");
+    }
+    answer(&kit, "hunter2");
+    kit.wait_for_all(&["Search servers", "gamma.local:1"]);
+    assert_eq!(
+        kit.record(GAMMA_URL),
+        Some(json!({ "type": "http", "http": { "url": GAMMA_URL, "password": "hunter2" } }))
+    );
+}
+
+/// An address that answers nothing is refused with a connection message, and nothing is saved.
+#[test]
+fn an_unreachable_server_is_refused_and_nothing_is_saved() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    add_url(&kit, DOWN_URL, "", "");
+    kit.wait_for("Could not connect to server");
+    assert!(kit.app.text().contains("Password"), "{}", kit.app.text());
+    assert_eq!(saved_count(&kit), 1);
+}
+
+/// A server added from /servers is saved with its password and listed. It is in the open dialog's tabs and in All
+/// straight away, and it connects with its event stream.
+#[test]
+fn an_added_server_shows_in_the_tabs_and_connects() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    add_url(&kit, GAMMA_URL, "", "hunter2");
+    kit.wait_for_all(&["Search servers", "gamma.local:1"]);
+    assert_eq!(
+        kit.record(GAMMA_URL),
+        Some(json!({ "type": "http", "http": { "url": GAMMA_URL, "password": "hunter2" } }))
+    );
+    // Gamma is the third server, after the launch server and beta.
+    kit.wait("gamma never connected", || matches!(kit.tui.servers.status(2), Status::Connected));
+    kit.app.press("escape");
+    kit.app.press("ctrl+o");
+    kit.wait_for_all(&["All", "gamma.local:1", "Gamma work", "gamma.local:1 · /gamma →"]);
+    kit.app.press("alt+4");
+    kit.wait_for("Gamma work");
+    assert!(!kit.app.text().contains("Beta work"), "{}", kit.app.text());
+}
+
+/// An address that is not http or https is refused at the address prompt, which stays open.
+#[test]
+fn an_address_that_is_not_http_is_refused() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    open_add(&kit);
+    answer(&kit, "ftp://gamma.local:1");
+    kit.wait_for("Enter a valid HTTP or HTTPS server address.");
+    assert!(kit.app.text().contains("Add server"), "{}", kit.app.text());
+    assert_eq!(saved_count(&kit), 1);
 }

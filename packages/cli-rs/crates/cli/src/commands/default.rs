@@ -3,10 +3,9 @@ use std::sync::Arc;
 use opencode_api::client::{Auth, Client};
 use opencode_api::generated::{FileListInput, LocationGetInput, LocationQueryInput, SessionID};
 use opencode_api::transport::Reqwest;
-use opencode_local::channel::{self, Channels};
+use opencode_local::channel::Channels;
 use opencode_local::cli_config::{CliConfig, Resolved};
 use opencode_local::paths::{self, Paths};
-use opencode_local::registration;
 use opencode_local::servers;
 use opencode_local::storage::Storage;
 use opencode_service::connect::{self, Env, Options, Source};
@@ -139,7 +138,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         no_plugins: args.no_plugins,
         flags,
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
-        storage_key: server.as_deref().and_then(|url| storage_key(&paths.state, &channels.storage, url)),
+        storage_key: server.as_deref().and_then(|url| connect::storage_key(&paths.state, &channels.storage, url)),
         saved: launch_saved,
         ..Args::default()
     };
@@ -175,18 +174,6 @@ fn not_a_directory(directory: &str) -> error::Result<()> {
     Err(Exit(1).into())
 }
 
-/// `ServiceConfig.storageKey`: the key that stores an explicit server's tabs apart, by its origin and base path. The
-/// registered service (`dev:live` too) has none, so it shares the managed TUI's layout.
-fn storage_key(state: &std::path::Path, channel: &str, server: &str) -> Option<String> {
-    let url = opencode_api::js::parse_url(server).ok()?;
-    let address = url.origin().ascii_serialization() + url.path().trim_end_matches('/');
-    let registered = registration::read(&state.join(channel::filename(channel)));
-    if registered.is_some_and(|registered| registered.url.trim_end_matches('/') == address) {
-        return None;
-    }
-    Some(opencode_util::hash::sha256_hex(address.as_bytes()))
-}
-
 /// The saved servers the TUI stays connected to besides the one it starts on, and the saved record of a `--server`
 /// launch. With `--server`, that launch server is skipped; without it, the registered local service (which has no
 /// storage key) is.
@@ -203,7 +190,7 @@ fn saved_servers(
     let found = listed
         .into_iter()
         .filter_map(|saved| {
-            let key = storage_key(state, channel, &saved.url);
+            let key = connect::storage_key(state, channel, &saved.url);
             let skipped = match &launch {
                 Some(url) => saved.url == *url,
                 None => key.is_none(),
@@ -263,22 +250,6 @@ mod tests {
         let client = Client::with_transport("http://opencode.local", Arc::new(Memory::new(routes))).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         runtime.block_on(super::server_directory(&client, "/project/")).unwrap()
-    }
-
-    // An explicit server keeps its own layout, by origin and base path, unless it is the registered service.
-    #[test]
-    fn storage_key_separates_explicit_servers_but_not_the_service() {
-        let state = opencode_util::temp::tempdir().unwrap();
-        let local = "http://127.0.0.1:49374";
-        std::fs::write(state.path().join("service.json"), json!({ "url": local, "pid": 1 }).to_string()).unwrap();
-        let key = |server: &str| super::storage_key(state.path(), "dev", server);
-        assert_eq!(key(&format!("{local}/")), None);
-        let first = key("https://EXAMPLE.com:443/first/");
-        // `Hash.sha256(url.origin + pathname)` as TypeScript names the file.
-        assert_eq!(first, Some(opencode_util::hash::sha256_hex(b"https://example.com/first")));
-        assert_eq!(key("https://example.com/first"), first);
-        assert_ne!(key("https://example.com/second"), first);
-        assert!(key("http://127.0.0.1:5000").is_some());
     }
 
     // The saved servers are the ones the launch does not connect to already, each keyed as its storage key says.

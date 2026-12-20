@@ -1,11 +1,12 @@
-//! The servers the TUI is connected to (the `servers` flag): rename, remove, retry and sign in.
+//! The servers the TUI is connected to (the `servers` flag): add, rename, remove, retry and sign in.
 
-use opencode_tui_ui::select::{FooterHint, Group, Select, SelectAction};
+use opencode_tui_ui::prompt::{Prompt, PromptProps};
+use opencode_tui_ui::select::{ActionRun, FooterHint, Group, Select, SelectAction};
 
 use super::open;
 use super::session_list::dialog_theme;
 use crate::prelude::*;
-use crate::servers::Status;
+use crate::servers::{Address, Status};
 
 thread_local! {
     static SERVERS: RefCell<Weak<Servers>> = const { RefCell::new(Weak::new()) };
@@ -75,6 +76,11 @@ fn show_row(tui: &Tui, initial: Option<usize>) {
                         bind!(weak, |servers, option: &SelectOption<usize>| servers.remove(option.value)),
                     )
                 },
+                SelectAction {
+                    bind: Some("ctrl+a".into()),
+                    run: ActionRun::Dialog(Rc::new(bind!(weak, |servers| servers.add()))),
+                    ..SelectAction::new("dialog.servers.add", "add", |_| {})
+                },
             ];
             props.dynamic_hints = Some(Rc::new(bind!(weak, |servers| servers.hints())));
             let (view, handle) = select::select(cx, props);
@@ -89,7 +95,7 @@ fn show_row(tui: &Tui, initial: Option<usize>) {
             view
         },
         None,
-        DialogOptions::default(),
+        DialogOptions::new(DialogSize::Large),
     );
 }
 
@@ -167,6 +173,11 @@ impl Servers {
             Status::SignedOut if tui.servers.saved(server) => sign_in(&tui, server),
             Status::SignedOut => {}
         }
+    }
+
+    fn add(&self) {
+        let Some(tui) = self.tui.upgrade() else { return };
+        add(&tui);
     }
 
     fn rename(&self, server: usize) {
@@ -289,6 +300,123 @@ fn sign_in(tui: &Tui, server: usize) {
         None,
         DialogOptions::default(),
     );
+}
+
+/// Add: the address or pairing link, then the name, then for a URL the password. Escape at any prompt goes back to the
+/// list. A failed add stays on its last prompt, so Enter retries it.
+fn add(tui: &Tui) {
+    add_prompt(
+        tui,
+        "Add server",
+        Some("Server address or pairing link"),
+        "http://localhost:4096".into(),
+        |tui, input, _| match crate::servers::check_address(tui, input) {
+            Ok(address) => {
+                let weak = tui.weak();
+                tui.app.defer(bind!(weak, |tui, _| add_name(&tui, address)));
+            }
+            Err(message) => tui.toasts.show(ToastOptions::new(Variant::Error, message)),
+        },
+    );
+}
+
+fn add_name(tui: &Tui, address: Address) {
+    let placeholder = match &address {
+        Address::Url(url) => opencode_local::servers::address(url),
+        Address::Link(link) => opencode_local::servers::address(&link.server),
+    }
+    .to_owned();
+    add_prompt(tui, "Server name (optional)", None, placeholder, move |tui, name, slot| {
+        let name = Some(name.to_owned());
+        match &address {
+            Address::Url(_) => {
+                let (weak, address) = (tui.weak(), address.clone());
+                tui.app.defer(bind!(weak, |tui, _| add_password(&tui, address, name)));
+            }
+            Address::Link(_) => submit(tui, address.clone(), name, None, slot),
+        }
+    });
+}
+
+fn add_password(tui: &Tui, address: Address, name: Option<String>) {
+    add_prompt(tui, "Password", None, "Password (optional)".into(), move |tui, password, slot| {
+        let password = (!password.trim().is_empty()).then(|| password.to_owned());
+        submit(tui, address.clone(), name.clone(), password, slot);
+    });
+}
+
+/// One prompt of the add flow, the address prompt included. Enter runs `confirm` with the value and the slot that holds
+/// this prompt while it is open; escape goes back to the list.
+fn add_prompt(
+    tui: &Tui,
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    placeholder: String,
+    confirm: impl Fn(&Tui, &str, &Rc<RefCell<Option<Prompt>>>) + 'static,
+) {
+    let (weak, confirm) = (tui.weak(), Rc::new(confirm));
+    tui.dialogs.replace(
+        move |cx| {
+            let slot: Rc<RefCell<Option<Prompt>>> = Rc::new(RefCell::new(None));
+            let (confirmed, cancelled, confirm) = (weak.clone(), weak.clone(), confirm.clone());
+            let confirm_slot = slot.clone();
+            let (view, handle) = opencode_tui_ui::prompt::prompt(
+                cx,
+                PromptProps {
+                    title: title.into(),
+                    subtitle: subtitle.map(Into::into),
+                    placeholder: Some(placeholder.clone()),
+                    busy_text: Some("Checking…".into()),
+                    on_confirm: Some(Rc::new(move |value: &str| {
+                        let Some(tui) = confirmed.upgrade() else { return };
+                        confirm(&tui, value, &confirm_slot);
+                    })),
+                    on_cancel: Some(Rc::new(bind!(cancelled, |tui| list(&tui)))),
+                    ..PromptProps::default()
+                },
+            );
+            *slot.borrow_mut() = Some(handle);
+            let owner = slot.clone();
+            cx.on_close(Disposer::new(move || {
+                owner.borrow_mut().take();
+            }));
+            view
+        },
+        None,
+        DialogOptions::default(),
+    );
+}
+
+/// Runs the add. The prompt in `slot` shows its busy state until the add completes.
+fn submit(
+    tui: &Tui,
+    address: Address,
+    name: Option<String>,
+    password: Option<String>,
+    slot: &Rc<RefCell<Option<Prompt>>>,
+) {
+    let Some(prompt) = slot.borrow().clone() else { return };
+    prompt.set_busy(true);
+    let done = slot.clone();
+    crate::servers::add(tui, address, name, password, move |tui, result| {
+        // Ignore a completion for a prompt that no longer exists.
+        let Some(prompt) = done.borrow().clone() else { return };
+        match result {
+            Ok(server) => back(tui, server),
+            Err(message) => {
+                prompt.set_busy(false);
+                tui.toasts.show(ToastOptions::new(Variant::Error, message));
+            }
+        }
+    });
+}
+
+/// Back to the list, after the add prompt that replaced it has closed.
+fn list(tui: &Tui) {
+    // Deferred: a prompt's cancel runs inside its own key handler, and showing the list there would replace the dialog
+    // that is still handling the key.
+    let weak = tui.weak();
+    tui.app.defer(bind!(weak, |tui, _| show(&tui)));
 }
 
 /// The glyph and colour of a server's status, on its row and on its machine tab: ● for connected, ◌ for a server

@@ -9,6 +9,7 @@ server's recent sessions only.
 `OPENCODE_PASSWORD` or `OPENCODE_SERVER_PASSWORD`), in plaintext, as desktop saves it. TUI storage files are written
 owner-only (0600) on unix, as desktop's store is. The TUI connects to every saved server at launch.
 Without `--server`, a saved record for the registered local service is skipped: that service is the launch server.
+A server added from /servers (C44) is saved the same way, with the password typed there, and connects at once.
 While any other server is saved, connected or not, the open dialog shows machine tabs: All, then this server, then the
 saved servers. A server that is not connected has ◌ before its label, muted while connecting or offline and in the
 warning colour when signed out, as /servers marks it. The tab row stays one line: when the tabs don't fit, labels are
