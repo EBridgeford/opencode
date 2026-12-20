@@ -11,8 +11,10 @@ owner-only (0600) on unix, as desktop's store is. The TUI connects to every save
 Without `--server`, a saved record for the registered local service is skipped: that service is the launch server.
 While any other server is saved, connected or not, the open dialog shows machine tabs: All, then this server, then the
 saved servers. A server that is not connected has ◌ before its label, muted while connecting or offline and in the
-warning colour when signed out. The tab row stays one line: when the tabs don't fit, labels are cut with "…", except
-the selected tab's. Tab, Shift+Tab (and
+warning colour when signed out, as /servers marks it. The tab row stays one line: when the tabs don't fit, labels are
+cut with "…", except the selected tab's. Each tab is labelled by its server: the saved display name, else the address.
+The local service, when it is not saved, is labelled by the hostname from `/api/info`, or "This computer" when that is
+not known. A rename shows at once. Tab, Shift+Tab (and
 Ctrl+PgDn/Ctrl+PgUp) cycle them, Alt+1–9 jump to one, and a click selects one; the filter is kept across tabs. Each
 server's tab lists its sessions and projects as the single-server dialog does, with → into a git project's worktrees.
 The All tab lists every server's sessions, attention first then most recent, then every server's projects, each row

@@ -34,6 +34,8 @@ pub struct Args {
     /// An explicit `--server` other than the registered service: tabs and terminal selections are stored apart
     /// (`server.storageKey`).
     pub storage_key: Option<String>,
+    /// The launch server's saved record, for a `--server` launch that the `servers` flag saved.
+    pub saved: Option<opencode_local::servers::Saved>,
     /// `skipInitialLoading` (`OPENCODE_FAST_BOOT`): no loading indicator shows while `--continue` or `--fork` resolves.
     pub skip_initial_loading: bool,
 }
@@ -58,6 +60,7 @@ impl Default for Args {
             no_plugins: false,
             flags: None,
             storage_key: None,
+            saved: None,
             skip_initial_loading: false,
         }
     }

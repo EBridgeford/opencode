@@ -1,7 +1,8 @@
 //! Several connected servers: the open dialog shows a tab per server, and opening one switches to its server.
 
-use crate::support::{self, Fake, Harness, Log};
+use crate::support::{self, Fake, Harness, Log, deref_harness};
 
+use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,8 +10,11 @@ use std::time::Duration;
 use opencode_api::client::Client;
 use opencode_api::memory::Memory;
 use opencode_api::transport::{BoxFuture, Request, Response, Transport};
+use opencode_local::servers::Saved;
+use opencode_local::storage::Storage;
 use opencode_tui::servers::{Server, Status};
-use opencode_tui::{Deps, Route};
+use opencode_tui::{Args, Deps, Route};
+use opentui::testing::TestApp;
 use serde_json::{Value, json};
 
 const ALPHA: &str = "/alpha";
@@ -25,6 +29,7 @@ fn fake(
     directory: &'static str,
     signed_out: bool,
     ready: Arc<AtomicBool>,
+    hostname: Option<&'static str>,
 ) -> Fake {
     let project = format!("proj_{}", &directory[1..]);
     // Each session is updated at its own time, so the order of the rows does not depend on the store's order of ties.
@@ -46,13 +51,19 @@ fn fake(
         running.iter().map(|id| ((*id).to_owned(), json!({ "type": "running" }))).collect();
     Fake::new(move |seen| {
         let path = seen.path.as_str();
-        if signed_out && path == "/api/location" {
+        let authorized =
+            seen.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == BETA_AUTH);
+        if signed_out && path == "/api/location" && !authorized {
             return (401, json!({}));
         }
         if path == "/api/location" && !ready.load(Ordering::SeqCst) {
             return (503, json!({}));
         }
         match (seen.method.as_str(), path) {
+            ("GET", "/api/info") => (
+                200,
+                json!({ "version": "1.4.2", "pid": 1, "hostname": hostname, "urls": [], "paths": { "tmp": "/tmp" } }),
+            ),
             ("GET", "/api/location") => (200, support::location(directory)),
             ("GET", "/api/project") => (
                 200,
@@ -110,25 +121,33 @@ impl Transport for Served {
 }
 
 /// Alpha, the launch server: an idle session and a busy one.
-fn alpha_fake() -> Fake {
+fn alpha_fake(hostname: Option<&'static str>) -> Fake {
     fake(
         &[("ses_alpha", "Alpha work"), ("ses_alpha_run", "Alpha running")],
         &["ses_alpha_run"],
         ALPHA,
         false,
         Arc::new(AtomicBool::new(true)),
+        hostname,
     )
 }
 
 /// Beta, a saved server: an idle session and a busy one.
 fn beta_fake(signed_out: bool, ready: Arc<AtomicBool>) -> Fake {
-    fake(&[("ses_beta", "Beta work"), ("ses_beta_run", "Beta running")], &["ses_beta_run"], BETA, signed_out, ready)
+    fake(
+        &[("ses_beta", "Beta work"), ("ses_beta_run", "Beta running")],
+        &["ses_beta_run"],
+        BETA,
+        signed_out,
+        ready,
+        None,
+    )
 }
 
 /// Home on the alpha server, with a beta server that answers its directory read once `beta_ready` is set. Returns the
 /// harness and the logs of alpha and beta.
 fn mount_beta(beta_signed_out: bool, beta_ready: Arc<AtomicBool>) -> (Harness, Log, Log) {
-    let alpha = Served::new(alpha_fake());
+    let alpha = Served::new(alpha_fake(None));
     let beta = Served::new(beta_fake(beta_signed_out, beta_ready));
     let (alpha_log, beta_log) = (alpha.fake.log(), beta.fake.log());
     let beta_client = Client::with_transport("http://beta.local:1", Arc::new(beta)).unwrap();
@@ -137,7 +156,9 @@ fn mount_beta(beta_signed_out: bool, beta_ready: Arc<AtomicBool>) -> (Harness, L
         route: Route::Home,
         events: true,
         servers: vec![Server {
-            label: "beta.local:1".into(),
+            address: "beta.local:1".into(),
+            saved: None,
+            name: None,
             client: beta_client,
             storage_key: Some("beta".into()),
             local: false,
@@ -157,7 +178,7 @@ fn mounted(beta_signed_out: bool) -> (Harness, Log, Log) {
 
 /// Home on the alpha server alone, with no other server configured.
 fn mount_alone() -> Harness {
-    let alpha = Served::new(alpha_fake());
+    let alpha = Served::new(alpha_fake(None));
     let deps = Deps { directory: ALPHA.into(), route: Route::Home, events: true, ..support::deps(Arc::new(alpha)) };
     support::mount(100, 34, deps)
 }
@@ -448,6 +469,282 @@ fn a_server_that_connects_while_the_dialog_is_open_lists_its_sessions() {
     h.wait_for_all(&["Beta running", "Beta work"]);
 }
 
+const LAUNCH_URL: &str = "http://opencode.local";
+const BETA_URL: &str = "http://beta.local:1";
+/// The `Authorization` header of the password `hunter2`, which beta accepts while it is signed out.
+const BETA_AUTH: &str = "Basic b3BlbmNvZGU6aHVudGVyMg==";
+
+/// What a test's servers look like. Beta is always a saved server; the launch server is unsaved unless `launch_saved`.
+#[derive(Default)]
+struct Setup {
+    /// The launch server's hostname from its `GET /api/info`.
+    hostname: Option<&'static str>,
+    /// Beta's `displayName`, when its saved record has one.
+    beta_name: Option<&'static str>,
+    /// Beta answers 503 to its directory read until the test sets `Kit::ready`.
+    beta_offline: bool,
+    /// Beta answers 401 until it is sent the password `hunter2`.
+    beta_signed_out: bool,
+    /// The launch server has a saved record too.
+    launch_saved: bool,
+    /// The `servers` flag, which is off in a test unless set here.
+    flag: bool,
+}
+
+/// A harness on the launch server with beta as a saved server. Its TUI storage holds their records in `servers.json`.
+struct Kit {
+    harness: Harness,
+    ready: Arc<AtomicBool>,
+    home: opencode_util::temp::TempDir,
+}
+
+deref_harness!(Kit);
+
+fn mount_kit(setup: Setup) -> Kit {
+    let home = opencode_util::temp::tempdir().unwrap();
+    let paths = support::home_paths(home.path());
+    let mut beta_record = json!({ "type": "http", "http": { "url": BETA_URL } });
+    if let Some(name) = setup.beta_name {
+        beta_record["displayName"] = json!(name);
+    }
+    let mut list = vec![beta_record];
+    if setup.launch_saved {
+        list.push(json!({ "type": "http", "http": { "url": LAUNCH_URL } }));
+    }
+    let storage = Storage::new(&paths.state, "test").unwrap();
+    fs::write(storage.file("servers").unwrap(), json!({ "list": list }).to_string()).unwrap();
+
+    let ready = Arc::new(AtomicBool::new(!setup.beta_offline));
+    let alpha = Served::new(alpha_fake(setup.hostname));
+    let beta = Served::new(beta_fake(setup.beta_signed_out, Arc::clone(&ready)));
+    let beta_client = Client::with_transport(BETA_URL, Arc::new(beta)).unwrap();
+    let deps = Deps {
+        directory: ALPHA.into(),
+        route: Route::Home,
+        events: true,
+        roots: support::roots(paths, "test"),
+        servers: vec![Server {
+            address: "beta.local:1".into(),
+            saved: Some(BETA_URL.into()),
+            name: setup.beta_name.map(str::to_owned),
+            client: beta_client,
+            storage_key: Some("beta".into()),
+            local: false,
+        }],
+        ..support::deps(Arc::new(alpha))
+    };
+    let saved = setup.launch_saved.then(|| Saved { url: LAUNCH_URL.into(), password: None, display_name: None });
+    // The launch server is this computer's service, which is what makes it unsaved local.
+    let args = Args { local: true, flags: setup.flag.then(|| "servers".to_owned()), saved, ..Args::default() };
+    let kit = Kit { harness: support::mount_on(TestApp::new(100, 34), deps, args), ready, home };
+    kit.wait("beta never settled", || !matches!(kit.tui.servers.status(1), Status::Connecting));
+    kit
+}
+
+impl Kit {
+    /// `servers.json` as it is on disk.
+    fn saved_file(&self) -> Value {
+        let state = support::home_paths(self.home.path()).state;
+        let file = Storage::new(&state, "test").unwrap().file("servers").unwrap();
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    /// The saved record for `url`, when it is still saved.
+    fn record(&self, url: &str) -> Option<Value> {
+        self.saved_file()["list"].as_array().unwrap().iter().find(|record| record["http"]["url"] == url).cloned()
+    }
+
+    /// Opens the servers list with beta's row selected. The launch server's row is first.
+    fn open_list_on_beta(&self) {
+        self.dispatch("servers.list");
+        self.wait_for("Search servers");
+        self.app.press("down");
+    }
+}
+
+/// A saved server is labelled by its display name on its tab and in the servers list, with its address under it.
+/// Without one, it is labelled by its address.
+#[test]
+fn a_saved_server_is_labelled_by_its_display_name_else_its_address() {
+    for (beta_name, label) in [(Some("Team lab"), "Team lab"), (None, "beta.local:1")] {
+        let kit = mount_kit(Setup { beta_name, flag: true, ..Setup::default() });
+        kit.app.press("ctrl+o");
+        kit.wait_for_all(&["All", label]);
+        kit.app.press("escape");
+        kit.dispatch("servers.list");
+        kit.wait_for_all(&["Search servers", label, "beta.local:1"]);
+    }
+}
+
+/// The unsaved launch server is labelled by the hostname from its `/api/info`, and its address is "This computer".
+#[test]
+fn the_unsaved_launch_server_is_labelled_by_its_hostname() {
+    let kit =
+        mount_kit(Setup { hostname: Some("work-mbp"), beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.app.press("ctrl+o");
+    kit.wait_for_all(&["All", "work-mbp", "Team lab"]);
+    kit.app.press("escape");
+    kit.dispatch("servers.list");
+    kit.wait_for_all(&["Search servers", "work-mbp", "This computer"]);
+}
+
+/// The unsaved launch server without a hostname in its `/api/info` is labelled "This computer".
+#[test]
+fn the_unsaved_launch_server_without_a_hostname_is_this_computer() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.app.press("ctrl+o");
+    kit.wait_for_all(&["All", "This computer", "Team lab"]);
+}
+
+/// Renaming a saved server in the servers list relabels its tab and All-tab rows without a restart, and saves the name.
+#[test]
+fn renaming_a_server_relabels_its_tab_and_saves_the_name() {
+    let kit = mount_kit(Setup { flag: true, ..Setup::default() });
+    kit.open_list_on_beta();
+    kit.app.press("ctrl+r");
+    kit.wait_for("Rename server");
+    kit.app.type_text("Team lab");
+    kit.app.press("return");
+    kit.wait_for_all(&["Search servers", "Team lab"]);
+    kit.app.press("escape");
+    kit.app.press("ctrl+o");
+    let screen = kit.wait_for_all(&["All", "Beta work", "Team lab · ", "Team lab · /beta →"]);
+    assert!(!screen.contains("beta.local:1"), "{screen}");
+    let record = kit.record(BETA_URL).expect("beta's record is gone");
+    assert_eq!(record["displayName"], "Team lab", "{record}");
+}
+
+/// A blank rename reverts the server to its address and removes the `displayName` from its record.
+#[test]
+fn a_blank_rename_reverts_to_the_address_and_removes_the_saved_name() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.open_list_on_beta();
+    kit.app.press("ctrl+r");
+    kit.wait_for("Rename server");
+    for _ in 0..16 {
+        kit.app.press("backspace");
+    }
+    kit.app.press("return");
+    kit.wait_gone("Team lab");
+    kit.wait_for("Search servers");
+    let record = kit.record(BETA_URL).expect("beta's record is gone");
+    assert!(record.get("displayName").is_none(), "{record}");
+    kit.app.press("escape");
+    kit.app.press("ctrl+o");
+    kit.wait_for_all(&["All", "beta.local:1"]);
+}
+
+/// Removing a parked server asks first; confirming drops its record, its row and its tab.
+#[test]
+fn removing_a_server_drops_its_record_row_and_tab_after_a_confirm() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.open_list_on_beta();
+    kit.app.press("ctrl+d");
+    kit.wait_for_all(&["Remove Team lab?", "It leaves your server list"]);
+    kit.app.press("right");
+    kit.app.press("return");
+    kit.wait_gone("Team lab");
+    kit.wait_for("Search servers");
+    // The server leaves the lists at once; its record is deleted after.
+    kit.wait("beta's record is still saved", || kit.record(BETA_URL).is_none());
+    kit.app.press("escape");
+    kit.app.press("ctrl+o");
+    kit.wait_for("Alpha running");
+    let screen = kit.app.text();
+    assert!(!screen.contains("All") && !screen.contains("beta.local:1"), "{screen}");
+}
+
+/// The server the TUI is on cannot be removed: ctrl+d shows a toast, asks nothing, and keeps both records.
+#[test]
+fn the_current_server_cannot_be_removed() {
+    let kit = mount_kit(Setup { launch_saved: true, beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.dispatch("servers.list");
+    kit.wait_for("Search servers");
+    kit.app.press("ctrl+d");
+    kit.wait_for("Switch to another server before removing this one");
+    assert!(!kit.app.text().contains("Remove "), "{}", kit.app.text());
+    assert!(kit.record(LAUNCH_URL).is_some(), "the current server's record was removed");
+    assert!(kit.record(BETA_URL).is_some(), "beta's record was removed");
+}
+
+/// The unsaved local server cannot be renamed or removed: its footer has no rename or remove hint, and ctrl+r and
+/// ctrl+d do nothing while it is focused. Moving to beta's row shows its hints, which shows the keys were handled.
+#[test]
+fn the_unsaved_local_server_cannot_be_renamed_or_removed() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.dispatch("servers.list");
+    kit.wait_for("Search servers");
+    let focused = kit.app.text();
+    assert!(!focused.contains("rename") && !focused.contains("remove"), "{focused}");
+    kit.app.press("ctrl+r");
+    kit.app.press("ctrl+d");
+    kit.app.press("down");
+    kit.wait_for("rename");
+    let screen = kit.app.text();
+    assert!(
+        screen.contains("Search servers") && !screen.contains("Rename server") && !screen.contains("Remove"),
+        "{screen}"
+    );
+}
+
+/// Enter on an offline server tries it again at once. The reconnect delay runs on the manual clock, which this test
+/// never advances, so the connection can only come from the retry.
+#[test]
+fn retry_connects_an_offline_server_as_soon_as_it_answers() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), beta_offline: true, flag: true, ..Setup::default() });
+    kit.wait("beta was not offline", || matches!(kit.tui.servers.status(1), Status::Offline));
+    kit.open_list_on_beta();
+    kit.wait_for_all(&["offline", "retry"]);
+    kit.ready.store(true, Ordering::SeqCst);
+    kit.app.press("return");
+    kit.wait("beta did not connect on retry", || matches!(kit.tui.servers.status(1), Status::Connected));
+}
+
+/// Enter on a signed-out saved server asks for its password; the password is saved and the server connects.
+#[test]
+fn signing_in_again_saves_the_password_and_connects() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), beta_signed_out: true, flag: true, ..Setup::default() });
+    kit.wait("beta was not signed out", || matches!(kit.tui.servers.status(1), Status::SignedOut));
+    kit.open_list_on_beta();
+    kit.wait_for_all(&["signed out", "sign in"]);
+    kit.app.press("return");
+    kit.wait_for("Sign in to Team lab");
+    kit.app.type_text("hunter2");
+    kit.app.press("return");
+    kit.wait("beta did not connect after signing in", || matches!(kit.tui.servers.status(1), Status::Connected));
+    let record = kit.record(BETA_URL).expect("beta's record is gone");
+    assert_eq!(record["http"]["password"], "hunter2", "{record}");
+}
+
+/// With the flag on, /servers opens the list from the slash command and from the palette.
+#[test]
+fn servers_opens_the_list_with_the_servers_flag() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.app.type_text("/servers");
+    kit.app.press("return");
+    kit.wait_for("Search servers");
+    kit.app.press("escape");
+    kit.app.press("ctrl+p");
+    kit.app.type_text("servers");
+    kit.wait_for("Servers");
+}
+
+/// With the flag off, /servers is not a command: typing it does not open the list, and the palette does not list it.
+#[test]
+fn servers_is_not_a_command_without_the_servers_flag() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), ..Setup::default() });
+    kit.app.press("ctrl+p");
+    kit.app.type_text("servers");
+    kit.wait_for("servers");
+    assert!(!kit.app.text().contains("Servers"), "{}", kit.app.text());
+    kit.app.press("escape");
+    kit.app.type_text("/servers");
+    kit.app.press("return");
+    kit.app.advance(Duration::from_millis(1));
+    let screen = kit.app.text();
+    assert!(!screen.contains("Search servers") && !screen.contains("Servers"), "{screen}");
+}
+
 /// Four more servers for the long tab row, each with one idle session. Each name is its tab's label.
 const FLEET: [(&str, &str, &str); 4] = [
     ("/build", "ses_build", "Build server for nightly releases"),
@@ -458,15 +755,17 @@ const FLEET: [(&str, &str, &str); 4] = [
 
 /// Home on the alpha server, with the `FLEET` servers connected as well: five tabs with long labels.
 fn mount_fleet() -> Harness {
-    let alpha = Served::new(alpha_fake());
+    let alpha = Served::new(alpha_fake(None));
     let servers = FLEET
         .iter()
         .enumerate()
         .map(|(index, &(directory, session, name))| {
-            let fake = fake(&[(session, name)], &[], directory, false, Arc::new(AtomicBool::new(true)));
+            let fake = fake(&[(session, name)], &[], directory, false, Arc::new(AtomicBool::new(true)), None);
             let url = format!("http://fleet{index}.local:1");
             Server {
-                label: name.to_owned(),
+                address: format!("fleet{index}.local:1"),
+                saved: None,
+                name: Some(name.to_owned()),
                 client: Client::with_transport(&url, Arc::new(Served::new(fake))).unwrap(),
                 storage_key: Some(format!("fleet{index}")),
                 local: false,

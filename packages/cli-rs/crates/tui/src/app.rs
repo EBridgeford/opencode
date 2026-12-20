@@ -649,11 +649,9 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
             .map(|storage| storage.with_server(args.storage_key.clone())),
     });
     let launch = crate::servers::Server {
-        label: match args.local {
-            // Desktop's name for this machine's server.
-            true => "This computer".to_owned(),
-            false => opencode_local::servers::address(deps.client.base_url().as_str().trim_end_matches('/')).to_owned(),
-        },
+        address: opencode_local::servers::address(deps.client.base_url().as_str().trim_end_matches('/')).to_owned(),
+        saved: args.saved.as_ref().map(|saved| saved.url.clone()),
+        name: args.saved.as_ref().and_then(|saved| saved.display_name.clone()),
         client: deps.client.clone(),
         storage_key: args.storage_key.clone(),
         local: args.local,
@@ -746,6 +744,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     crate::features::links::install(&tui);
     crate::dialogs::settings::install(&tui);
     crate::dialogs::mcp::install(&tui);
+    crate::dialogs::servers::install(&tui);
     crate::dialogs::working_directory::install(&tui);
     crate::dialogs::theme_list::install(&tui);
     crate::dialogs::status::install(&tui);

@@ -120,9 +120,10 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
     {
         log::warn!("failed to remember server: {error}");
     }
-    let saved = storage.as_ref().map_or_else(Vec::new, |storage| {
-        saved_servers(storage, &paths.state, &channels.storage, server.as_deref(), &transport)
-    });
+    let (saved, launch_saved) = storage.as_ref().map_or_else(
+        || (Vec::new(), None),
+        |storage| saved_servers(storage, &paths.state, &channels.storage, server.as_deref(), &transport),
+    );
     let tui_args = Args {
         version: crate::help::VERSION.to_owned(),
         prompt: args.prompt.clone(),
@@ -139,6 +140,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         flags,
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
         storage_key: server.as_deref().and_then(|url| storage_key(&paths.state, &channels.storage, url)),
+        saved: launch_saved,
         ..Args::default()
     };
     let plugins = External { config_dir: paths.config.clone(), cwd: directory.clone() };
@@ -185,17 +187,20 @@ fn storage_key(state: &std::path::Path, channel: &str, server: &str) -> Option<S
     Some(opencode_util::hash::sha256_hex(address.as_bytes()))
 }
 
-/// The saved servers the TUI stays connected to besides the one it starts on. With `--server`, that launch server
-/// is skipped; without it, the registered local service (which has no storage key) is.
+/// The saved servers the TUI stays connected to besides the one it starts on, and the saved record of a `--server`
+/// launch. With `--server`, that launch server is skipped; without it, the registered local service (which has no
+/// storage key) is.
 fn saved_servers(
     storage: &Storage,
     state: &std::path::Path,
     channel: &str,
     launch: Option<&str>,
     transport: &Arc<Reqwest>,
-) -> Vec<Server> {
+) -> (Vec<Server>, Option<servers::Saved>) {
     let launch = launch.and_then(servers::normalize);
-    servers::list(storage)
+    let listed = servers::list(storage);
+    let launch_saved = launch.as_ref().and_then(|url| listed.iter().find(|saved| saved.url == *url).cloned());
+    let found = listed
         .into_iter()
         .filter_map(|saved| {
             let key = storage_key(state, channel, &saved.url);
@@ -212,7 +217,9 @@ fn saved_servers(
             });
             match client {
                 Ok(client) => Some(Server {
-                    label: servers::address(&saved.url).to_owned(),
+                    address: servers::address(&saved.url).to_owned(),
+                    saved: Some(saved.url.clone()),
+                    name: saved.display_name.clone(),
                     client,
                     storage_key: key,
                     local: false,
@@ -223,7 +230,8 @@ fn saved_servers(
                 }
             }
         })
-        .collect()
+        .collect();
+    (found, launch_saved)
 }
 
 /// A remote server may not see the client's working directory, or may never answer for it; fall back to the server's
@@ -281,9 +289,10 @@ mod tests {
         servers::remember(&storage, "http://127.0.0.1:5001", Some("pw")).unwrap();
         servers::remember(&storage, "h2:5002", None).unwrap();
         let transport = Arc::new(Reqwest::default());
-        let found = super::saved_servers(&storage, state.path(), "dev", Some("http://127.0.0.1:5001/"), &transport);
+        let (found, _) =
+            super::saved_servers(&storage, state.path(), "dev", Some("http://127.0.0.1:5001/"), &transport);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].label, "h2:5002");
+        assert_eq!(found[0].address, "h2:5002");
         assert_eq!(found[0].storage_key, Some(opencode_util::hash::sha256_hex(b"http://h2:5002")));
     }
 

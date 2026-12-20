@@ -22,6 +22,7 @@ pub mod palette;
 pub mod pending_steer;
 pub mod queued;
 pub mod rename;
+pub mod servers;
 pub mod session_list;
 pub mod settings;
 pub mod shell_output;

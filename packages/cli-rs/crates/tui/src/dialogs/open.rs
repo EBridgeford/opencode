@@ -13,6 +13,7 @@ use opencode_tui_ui::select::{FooterHint, Gutter, Select};
 use std::collections::{HashMap, HashSet};
 use unicode_width::UnicodeWidthStr;
 
+use super::servers::status_mark;
 use super::session_list::{
     attention, basename, dialog_theme, now_ms, project_name, running, session_label, status_gutter, title,
 };
@@ -45,7 +46,10 @@ pub(crate) fn event(event: &Handled) {
 pub(crate) fn servers_changed() {
     let Some(open) = OPEN.with(|open| open.borrow().upgrade()) else { return };
     let Some(tui) = open.tui() else { return };
-    let unread: Vec<usize> = (0..tui.servers.len())
+    let unread: Vec<usize> = tui
+        .servers
+        .ids()
+        .into_iter()
         .filter(|server| *server != tui.servers.active())
         .filter(|server| !open.state.borrow().others_read.contains_key(server))
         .collect();
@@ -88,6 +92,11 @@ struct Selection {
 
 /// Opens the dialog (`open.menu`), unless it is open already.
 pub fn show(tui: &Tui) {
+    show_machine(tui, None);
+}
+
+/// Opens the dialog with the machine tab `machine` selected, unless it is open already.
+pub(crate) fn show_machine(tui: &Tui, machine: Option<usize>) {
     if tui.dialogs.key().as_deref() == Some(KEY) {
         return;
     }
@@ -97,7 +106,7 @@ pub fn show(tui: &Tui) {
             view: OpenView::Projects,
             filter: String::new(),
             moved: false,
-            machine: None,
+            machine,
             sessions: RECENT.with(|recent| recent.borrow().get(&tui.servers.active()).cloned().unwrap_or_default()),
             others_read: HashMap::new(),
             recent: None,
@@ -330,7 +339,7 @@ impl Open {
                 open.refresh();
             }),
         );
-        for server in (0..tui.servers.len()).filter(|server| *server != active_server) {
+        for server in tui.servers.ids().into_iter().filter(|server| *server != active_server) {
             self.load_server(&tui, server);
         }
     }
@@ -342,7 +351,7 @@ impl Open {
         quiet(tui, store.project_sync());
         self.state.borrow_mut().others_read.insert(server, None);
         let data = store.clone();
-        let client = tui.servers.client(server).clone();
+        let client = tui.servers.client(server);
         tui.app.spawn(
             async move { client.session_list(&recent_input()).await },
             bind!(self, |open, _, result| {
@@ -436,7 +445,7 @@ impl Open {
     fn load_worktrees(self: &Rc<Self>, server: usize, id: ProjectID) {
         let Some(tui) = self.tui() else { return };
         self.state.borrow_mut().worktrees = None;
-        let client = tui.servers.client(server).clone();
+        let client = tui.servers.client(server);
         let input = WorktreeListInput { project_id: id.clone() };
         tui.app.spawn(
             async move { client.worktree_list(&input).await },
@@ -461,7 +470,7 @@ impl Open {
                 };
                 // Once per project, ask the server to look for new worktrees.
                 if refresh {
-                    let client = tui.servers.client(server).clone();
+                    let client = tui.servers.client(server);
                     tui.app.runtime().spawn(async move {
                         let input = WorktreeRefreshInput { project_id: id };
                         let _ = client.worktree_refresh(&input).await;
@@ -561,7 +570,7 @@ impl Open {
             machines.iter().map(|&machine| machine_mark(&tui, &theme, machine)).collect();
         let labels: Vec<String> = machines
             .iter()
-            .map(|&machine| machine.map_or_else(|| "All".into(), |server| tui.servers.label(server).to_owned()))
+            .map(|&machine| machine.map_or_else(|| "All".into(), |server| tui.servers.label(server)))
             .collect();
         // Each tab's padding, then its glyph and the space after it.
         let fixed: Vec<usize> =
@@ -607,13 +616,14 @@ impl Open {
 
     /// The machine tabs show in the Projects view, not a worktree view, when there is more than one server.
     fn tabs_shown(&self, tui: &Tui) -> bool {
-        tui.servers.len() > 1 && self.worktree_project().is_none()
+        tui.servers.ids().len() > 1 && self.worktree_project().is_none()
     }
 
     fn hints(&self) -> Vec<FooterHint> {
         vec![
             FooterHint { title: "machines".into(), label: "tab".into(), group: None },
             FooterHint { title: "jump".into(), label: "alt+1-9".into(), group: None },
+            FooterHint { title: "servers".into(), label: "ctrl+s".into(), group: None },
         ]
     }
 
@@ -637,7 +647,7 @@ impl Open {
             return self.worktree_options(server, &id);
         }
         let Some(tui) = self.tui() else { return Vec::new() };
-        if tui.servers.len() <= 1 {
+        if tui.servers.ids().len() <= 1 {
             let (sessions, projects) = self.server_rows(&tui, tui.servers.active(), false);
             return sessions.into_iter().map(|row| row.2).chain(projects).collect();
         }
@@ -645,7 +655,7 @@ impl Open {
         let Some(server) = machine else {
             let mut sessions = Vec::new();
             let mut projects = Vec::new();
-            for server in 0..tui.servers.len() {
+            for server in tui.servers.ids() {
                 let (rows, server_projects) = self.server_rows(&tui, server, true);
                 sessions.extend(rows);
                 projects.extend(server_projects);
@@ -696,7 +706,8 @@ impl Open {
             active && crate::features::session_links::parse_id(&state.filter) == Some(matched.id.as_str())
         });
         let filtering = !state.filter.trim().is_empty();
-        let tag = labelled.then(|| tui.servers.label(server));
+        let label = labelled.then(|| tui.servers.label(server));
+        let tag = label.as_deref();
         let rows = tui
             .servers
             .store(server)
@@ -903,7 +914,7 @@ impl Open {
         let Some(tui) = self.tui() else { return };
         let Some(prompt) = self.prompt.borrow().clone() else { return };
         prompt.set_busy(true);
-        let client = tui.servers.client(server).clone();
+        let client = tui.servers.client(server);
         let input = WorktreeCreateInput {
             project_id: id,
             name: (!name.is_empty()).then_some(name),
@@ -931,6 +942,15 @@ impl Open {
         );
     }
 
+    /// Closes this dialog and opens `/servers`.
+    fn servers(self: &Rc<Self>) {
+        let Some(tui) = self.tui() else { return };
+        tui.app.defer(bind!(tui, |tui, _| {
+            tui.dialogs.clear();
+            crate::dialogs::servers::show(&tui);
+        }));
+    }
+
     fn choose(self: &Rc<Self>, target: Target) {
         let Some(tui) = self.tui() else { return };
         tui.app.defer(bind!(tui, |tui, _| {
@@ -955,7 +975,7 @@ impl Open {
 
 /// The machine tabs in order: All, then each server by index.
 fn machine_tabs(tui: &Tui) -> Vec<Option<usize>> {
-    std::iter::once(None).chain((0..tui.servers.len()).map(Some)).collect()
+    std::iter::once(None).chain(tui.servers.ids().into_iter().map(Some)).collect()
 }
 
 /// The status glyph and colour a machine tab shows before its label. A connected server shows none.
@@ -963,8 +983,7 @@ fn machine_mark(tui: &Tui, theme: &Theme, machine: Option<usize>) -> Option<(&'s
     let server = machine?;
     match tui.servers.status(server) {
         Status::Connected => None,
-        Status::SignedOut => Some(("◌", theme.text.feedback.warning.base)),
-        Status::Connecting | Status::Offline => Some(("◌", theme.text.muted)),
+        status => Some(status_mark(theme, &status)),
     }
 }
 
@@ -1005,6 +1024,8 @@ fn machine_commands(weak: Weak<Open>) -> Vec<TuiCommand> {
             .title(format!("Machine {number}"))
             .group("Dialog")
     }));
+    commands
+        .push(TuiCommand::inline("ctrl+s", bind!(weak, |open, _, _| open.servers())).title("Servers").group("Dialog"));
     commands
 }
 

@@ -13,6 +13,8 @@ pub struct Saved {
     /// Normalized, see [`normalize`].
     pub url: String,
     pub password: Option<String>,
+    /// The record's `displayName`, trimmed; None when absent or blank.
+    pub display_name: Option<String>,
 }
 
 /// `normalizeServerUrl`: trimmed, `http://` when it names no scheme (http/https compared case-insensitively and
@@ -68,10 +70,45 @@ pub fn remember(storage: &Storage, url: &str, password: Option<&str>) -> Result<
     Ok(())
 }
 
+/// Sets the `displayName` of the saved record for `url`, trimmed. None or a blank name removes it. Desktop keeps the
+/// name on the record the same way (`opencode-servers/src/registry.rs`). Every other field stays as it is.
+pub fn rename(storage: &Storage, url: &str, name: Option<&str>) -> Result<(), Error> {
+    let Some(url) = normalize(url) else { return Ok(()) };
+    let name = name.map(str::trim).filter(|name| !name.is_empty());
+    storage.update(KEY, &json!({ "list": [] }), |value| {
+        let Some(records) = value.get_mut("list").and_then(Value::as_array_mut) else { return };
+        for record in records.iter_mut().filter(|record| parse(record).is_some_and(|saved| saved.url == url)) {
+            match name {
+                Some(name) => record["displayName"] = json!(name),
+                None => {
+                    if let Some(object) = record.as_object_mut() {
+                        object.remove("displayName");
+                    }
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Drops the saved record for `url`. Every other record and field stays as it is.
+pub fn remove(storage: &Storage, url: &str) -> Result<(), Error> {
+    let Some(url) = normalize(url) else { return Ok(()) };
+    storage.update(KEY, &json!({ "list": [] }), |value| {
+        let Some(records) = value.get_mut("list").and_then(Value::as_array_mut) else { return };
+        records.retain(|record| !parse(record).is_some_and(|saved| saved.url == url));
+    })?;
+    Ok(())
+}
+
 /// One record as `list` reads it: `{ http: { url, password? } }`, the shape desktop writes.
 fn parse(record: &Value) -> Option<Saved> {
     let http = record.get("http")?;
-    Some(Saved { url: normalize(http["url"].as_str()?)?, password: http["password"].as_str().map(str::to_owned) })
+    Some(Saved {
+        url: normalize(http["url"].as_str()?)?,
+        password: http["password"].as_str().map(str::to_owned),
+        display_name: record["displayName"].as_str().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned),
+    })
 }
 
 /// The record `remember` writes, shaped as desktop's `saved_http_json`.
@@ -109,10 +146,93 @@ mod tests {
         assert_eq!(
             list(&storage),
             [
-                Saved { url: "http://h1:1".into(), password: None },
-                Saved { url: "http://h2:1".into(), password: Some("p".into()) },
-                Saved { url: "https://H3:2".into(), password: Some(String::new()) },
+                Saved { url: "http://h1:1".into(), password: None, display_name: None },
+                Saved { url: "http://h2:1".into(), password: Some("p".into()), display_name: None },
+                Saved { url: "https://H3:2".into(), password: Some(String::new()), display_name: None },
             ]
+        );
+    }
+
+    #[test]
+    fn list_reads_the_display_name_trimmed_and_blank_as_none() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let storage = Storage::new(state.path(), "test").unwrap();
+        fs::write(
+            storage.file(KEY).unwrap(),
+            r#"{"list":[{"type":"http","displayName":"  Home  ","http":{"url":"h1:1"}},{"type":"http","displayName":"  ","http":{"url":"h2:1"}},{"type":"http","http":{"url":"h3:1"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            list(&storage).iter().map(|saved| saved.display_name.as_deref()).collect::<Vec<_>>(),
+            [Some("Home"), None, None]
+        );
+    }
+
+    #[test]
+    fn rename_sets_the_display_name_and_keeps_every_other_field() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let storage = Storage::new(state.path(), "test").unwrap();
+        fs::write(
+            storage.file(KEY).unwrap(),
+            r#"{"list":[{"type":"http","label":"x","http":{"url":"http://h:1/","username":"u","password":"p"}},{"type":"http","http":{"url":"h2:2"}}],"other":1}"#,
+        )
+        .unwrap();
+        rename(&storage, "h:1", Some("  Work  ")).unwrap();
+        assert_eq!(
+            storage.load(KEY, &json!({})).unwrap(),
+            json!({
+                "list": [
+                    { "type": "http", "label": "x", "displayName": "Work", "http": { "url": "http://h:1/", "username": "u", "password": "p" } },
+                    { "type": "http", "http": { "url": "h2:2" } }
+                ],
+                "other": 1
+            })
+        );
+        rename(&storage, "h:1/", None).unwrap();
+        assert_eq!(
+            storage.load(KEY, &json!({})).unwrap(),
+            json!({
+                "list": [
+                    { "type": "http", "label": "x", "http": { "url": "http://h:1/", "username": "u", "password": "p" } },
+                    { "type": "http", "http": { "url": "h2:2" } }
+                ],
+                "other": 1
+            })
+        );
+        rename(&storage, "h:1", Some("Work")).unwrap();
+        rename(&storage, "h:1", Some("  ")).unwrap();
+        assert_eq!(list(&storage)[0].display_name, None);
+        let before = storage.load(KEY, &json!({})).unwrap();
+        rename(&storage, "other:9", Some("x")).unwrap();
+        assert_eq!(storage.load(KEY, &json!({})).unwrap(), before);
+    }
+
+    #[test]
+    fn remove_drops_only_the_matching_record() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let storage = Storage::new(state.path(), "test").unwrap();
+        fs::write(
+            storage.file(KEY).unwrap(),
+            r#"{"list":[{"type":"http","label":"x","http":{"url":"http://h:1","password":"p"}},{"type":"http","http":{"url":"h2:2"}}],"other":1}"#,
+        )
+        .unwrap();
+        remove(&storage, "h:1/").unwrap();
+        assert_eq!(
+            storage.load(KEY, &json!({})).unwrap(),
+            json!({ "list": [{ "type": "http", "http": { "url": "h2:2" } }], "other": 1 })
+        );
+    }
+
+    #[test]
+    fn remember_after_a_rename_keeps_the_display_name() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let storage = Storage::new(state.path(), "test").unwrap();
+        remember(&storage, "h:1", None).unwrap();
+        rename(&storage, "h:1", Some("Work")).unwrap();
+        remember(&storage, "h:1", Some("pw")).unwrap();
+        assert_eq!(
+            list(&storage),
+            [Saved { url: "http://h:1".into(), password: Some("pw".into()), display_name: Some("Work".into()) }]
         );
     }
 
