@@ -1,10 +1,11 @@
 //! Open a recent session or worktree.
 
 use opencode_api::generated::{
-    Project, ProjectID, SessionGetInput, SessionInfo, SessionListInput, SessionListInputOrder, WorktreeCreateInput,
+    ProjectID, SessionGetInput, SessionInfo, SessionListInput, SessionListInputOrder, WorktreeCreateInput,
     WorktreeListInput, WorktreeRefreshInput,
 };
 use opencode_tui_ui::dialog::DIALOG_LIST_INSET;
+use opencode_tui_ui::locale::{string_width, truncate_width};
 use opencode_tui_ui::motion::Spinner;
 use opencode_tui_ui::path::abbreviate_home;
 use opencode_tui_ui::prompt::{Prompt, PromptProps, prompt};
@@ -32,8 +33,10 @@ thread_local! {
 pub(crate) fn event(event: &Handled) {
     let Handled::WorktreeUpdated(event) = event else { return };
     let Some(open) = OPEN.with(|open| open.borrow().upgrade()) else { return };
-    if open.select.borrow().is_some() && open.worktree_project().as_ref() == Some(&event.data.project_id) {
-        open.load_worktrees(event.data.project_id.clone());
+    let Some(tui) = open.tui() else { return };
+    let server = tui.servers.active();
+    if open.select.borrow().is_some() && open.worktree_project() == Some((server, event.data.project_id.clone())) {
+        open.load_worktrees(server, event.data.project_id.clone());
     }
 }
 
@@ -61,15 +64,19 @@ pub enum Target {
         session: Option<SessionID>,
     },
     Project {
+        server: usize,
         directory: String,
         project_id: Option<ProjectID>,
     },
 }
 
+/// A session row with its attention mark and last update, which sort the rows of several servers together.
+type SessionRow = (bool, f64, SelectOption<Target>);
+
 #[derive(Clone, Debug, PartialEq)]
 enum OpenView {
     Projects,
-    Worktrees(ProjectID),
+    Worktrees(usize, ProjectID),
 }
 
 #[derive(Clone)]
@@ -90,6 +97,7 @@ pub fn show(tui: &Tui) {
             view: OpenView::Projects,
             filter: String::new(),
             moved: false,
+            machine: None,
             sessions: RECENT.with(|recent| recent.borrow().get(&tui.servers.active()).cloned().unwrap_or_default()),
             others_read: HashMap::new(),
             recent: None,
@@ -102,6 +110,8 @@ pub fn show(tui: &Tui) {
         select: RefCell::new(None),
         prompt: RefCell::new(None),
         footer: View::new(&tui.app),
+        machines: View::new(&tui.app).row().margin_edge(Edge::Left, -1),
+        tabs: RefCell::new(Vec::new()),
     });
     OPEN.with(|slot| *slot.borrow_mut() = Rc::downgrade(&open));
     open.build(Selection { view: OpenView::Projects, filter: String::new(), selected: None });
@@ -115,12 +125,18 @@ struct Open {
     select: RefCell<Option<Select<Target>>>,
     prompt: RefCell<Option<Prompt>>,
     footer: View,
+    /// The machine tabs, drawn as the dialog's header.
+    machines: View,
+    /// Each tab's view, status glyph and label, built once and repainted by `render_machines`.
+    tabs: RefCell<Vec<(View, Text, Text)>>,
 }
 
 struct State {
     view: OpenView,
     filter: String,
     moved: bool,
+    /// The machine tab shown; `None` is All. Not part of the selection, so it survives builds and backs.
+    machine: Option<usize>,
     /// `props.sessions`: the recent read.
     sessions: Vec<SessionInfo>,
     /// Each other server's recent read: absent until requested, `None` while loading, then whether it succeeded.
@@ -132,7 +148,7 @@ struct State {
     matched: Option<SessionInfo>,
     /// The worktree directories of the open project; `None` while loading.
     worktrees: Option<Vec<String>>,
-    refreshed: HashSet<ProjectID>,
+    refreshed: HashSet<(usize, ProjectID)>,
     back: Option<Selection>,
 }
 
@@ -151,9 +167,10 @@ impl Open {
             state.filter = selection.filter.clone();
         }
         let worktrees = match &selection.view {
-            OpenView::Worktrees(id) => Some(id.clone()),
+            OpenView::Worktrees(server, id) => Some((*server, id.clone())),
             OpenView::Projects => None,
         };
+        let tabs = self.tabs_shown(&tui);
         let open = self.clone();
         let current = tui.data.read(|state| match &*tui.route() {
             Route::Session { id } => Some(Target::Session(state.root(&id).into())),
@@ -164,7 +181,7 @@ impl Open {
                 let weak = Rc::downgrade(&open);
                 let mut props = SelectProps::dynamic(
                     match &worktrees {
-                        Some(id) => format!("{} / Worktrees", open.project_title(id)),
+                        Some((server, id)) => format!("{} / Worktrees", open.project_title(*server, id)),
                         None => "Open".into(),
                     },
                     Rc::new(bind!(weak, |open, filter: &str| {
@@ -200,6 +217,11 @@ impl Open {
                             .title("Show project worktrees")
                             .group("Dialog"),
                     ];
+                }
+                if tabs {
+                    props.bindings.extend(machine_commands(weak.clone()));
+                    props.dynamic_hints = Some(Rc::new(bind!(weak, |open| open.hints())));
+                    props.header = Some(open.machines.as_any());
                 }
                 let app = cx.app.clone();
                 let theme = cx.theme.clone();
@@ -240,6 +262,7 @@ impl Open {
 
                 *open.select.borrow_mut() = Some(select);
                 open.render_footer();
+                open.render_machines();
                 if let Some(tui) = open.tui() {
                     // Repaints after each store flush that touched the projects or the active location.
                     cx.on_close(tui.follow(&open, |open, tui, changes| {
@@ -257,21 +280,22 @@ impl Open {
             None,
             DialogOptions::new(DialogSize::Large).key(KEY),
         );
-        if let Some(id) = &self.worktree_project() {
-            self.load_worktrees(id.clone());
+        if let Some((server, id)) = self.worktree_project() {
+            self.load_worktrees(server, id);
         }
     }
 
-    fn worktree_project(&self) -> Option<ProjectID> {
+    fn worktree_project(&self) -> Option<(usize, ProjectID)> {
         match &self.state.borrow().view {
-            OpenView::Worktrees(id) => Some(id.clone()),
+            OpenView::Worktrees(server, id) => Some((*server, id.clone())),
             OpenView::Projects => None,
         }
     }
 
-    fn project_title(&self, id: &ProjectID) -> String {
+    fn project_title(&self, server: usize, id: &ProjectID) -> String {
         let Some(tui) = self.tui() else { return "Project".into() };
-        tui.data.read(|store| project_name(store.project(id))).unwrap_or_else(|| "Project".into())
+        let Some(data) = tui.servers.store(server) else { return "Project".into() };
+        data.read(|store| project_name(store.project(id))).unwrap_or_else(|| "Project".into())
     }
 
     /// The recent read, and the projects and the active location's info into the store. The dialog follows the
@@ -409,16 +433,16 @@ impl Open {
         );
     }
 
-    fn load_worktrees(self: &Rc<Self>, id: ProjectID) {
+    fn load_worktrees(self: &Rc<Self>, server: usize, id: ProjectID) {
         let Some(tui) = self.tui() else { return };
         self.state.borrow_mut().worktrees = None;
-        let client = tui.data.client().clone();
+        let client = tui.servers.client(server).clone();
         let input = WorktreeListInput { project_id: id.clone() };
         tui.app.spawn(
             async move { client.worktree_list(&input).await },
             bind!(self, |open, _, result| {
                 let Some(tui) = open.tui() else { return };
-                if open.worktree_project().as_ref() != Some(&id) {
+                if open.worktree_project() != Some((server, id.clone())) {
                     return;
                 }
                 let directories = match result {
@@ -433,11 +457,11 @@ impl Open {
                 let refresh = {
                     let mut state = open.state.borrow_mut();
                     state.worktrees = Some(directories);
-                    state.refreshed.insert(id.clone())
+                    state.refreshed.insert((server, id.clone()))
                 };
                 // Once per project, ask the server to look for new worktrees.
                 if refresh {
-                    let client = tui.data.client().clone();
+                    let client = tui.servers.client(server).clone();
                     tui.app.runtime().spawn(async move {
                         let input = WorktreeRefreshInput { project_id: id };
                         let _ = client.worktree_refresh(&input).await;
@@ -460,6 +484,7 @@ impl Open {
                 select.move_to(&previous.value);
             }
         }
+        self.render_machines();
         self.render_footer();
     }
 
@@ -470,7 +495,7 @@ impl Open {
         self.footer.clear();
         let state = self.state.borrow();
         let line: Option<AnyWidget> = match state.view {
-            OpenView::Worktrees(_) => state
+            OpenView::Worktrees(..) => state
                 .worktrees
                 .is_none()
                 .then(|| Spinner::new(app).color(theme.text.muted).label("Loading worktrees…").as_any()),
@@ -501,10 +526,101 @@ impl Open {
         }
     }
 
+    fn render_machines(&self) {
+        let Some(tui) = self.tui() else { return };
+        if !self.tabs_shown(&tui) {
+            return;
+        }
+        let theme = dialog_theme(&tui);
+        let app = &tui.app;
+        let current = self.state.borrow().machine;
+        let weak = OPEN.with(|open| open.borrow().clone());
+        let machines = machine_tabs(&tui);
+        // Built once, so a refresh only repaints. A refresh that replaced the tabs would drop the widget a click
+        // is pressed on, and the release would then find no tab.
+        let mut tabs = self.tabs.borrow_mut();
+        if tabs.is_empty() {
+            for &machine in &machines {
+                let glyph = Text::new(app, "").wrap(WrapMode::None).shrink(0.0);
+                let label = Text::new(app, "").wrap(WrapMode::None);
+                let tab = View::new(app).row().padding_x(1).shrink(0.0).child(&glyph).child(&label);
+                tab.mouse_pointer(MousePointer::POINTER).on_mouse(bind!(weak, |open, _, event| {
+                    if let MouseEventKind::Up(MouseButton::Left) = event.kind {
+                        let again = open.clone();
+                        open.defer(move || again.select_machine(machine));
+                    }
+                }));
+                self.machines.add(&tab);
+                tabs.push((tab, glyph, label));
+            }
+        }
+        // The row starts one cell left of the content (`margin_edge` Left -1), so it is one cell wider than it.
+        let dialog = u32::from(tui.app.size().0).saturating_sub(2).min(DialogSize::Large.width());
+        let room = select::content_width(dialog) as usize + 1;
+        let marks: Vec<Option<(&'static str, Color)>> =
+            machines.iter().map(|&machine| machine_mark(&tui, &theme, machine)).collect();
+        let labels: Vec<String> = machines
+            .iter()
+            .map(|&machine| machine.map_or_else(|| "All".into(), |server| tui.servers.label(server).to_owned()))
+            .collect();
+        // Each tab's padding, then its glyph and the space after it.
+        let fixed: Vec<usize> =
+            marks.iter().map(|mark| 2 + mark.map_or(0, |(glyph, _)| string_width(glyph) + 1)).collect();
+        let active = machines.iter().position(|&machine| machine == current).unwrap_or(0);
+        let shown = fit_labels(&labels, &fixed, active, room);
+        for (((&machine, mark), text), (tab, glyph, label)) in machines.iter().zip(marks).zip(shown).zip(tabs.iter()) {
+            let (fg, bg) = if machine == current {
+                (theme.text.action.primary.focused, theme.background.action.primary.focused)
+            } else {
+                (theme.text.muted, Color::TRANSPARENT)
+            };
+            tab.bg(bg);
+            glyph.set_text(mark.map_or(String::new(), |(symbol, _)| format!("{symbol} ")));
+            glyph.fg(mark.map_or(fg, |(_, color)| color));
+            label.set_text(text).fg(fg);
+        }
+    }
+
+    fn select_machine(self: &Rc<Self>, machine: Option<usize>) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.machine = machine;
+            state.moved = false;
+        }
+        self.refresh();
+    }
+
+    fn step_machine(self: &Rc<Self>, delta: i64) {
+        let Some(tui) = self.tui() else { return };
+        let tabs = machine_tabs(&tui);
+        let current = self.state.borrow().machine;
+        let at = tabs.iter().position(|tab| *tab == current).unwrap_or(0);
+        self.select_machine(tabs[select::move_wrap(at, tabs.len(), delta)]);
+    }
+
+    fn jump_machine(self: &Rc<Self>, number: usize) {
+        let Some(tui) = self.tui() else { return };
+        if let Some(&machine) = machine_tabs(&tui).get(number - 1) {
+            self.select_machine(machine);
+        }
+    }
+
+    /// The machine tabs show in the Projects view, not a worktree view, when there is more than one server.
+    fn tabs_shown(&self, tui: &Tui) -> bool {
+        tui.servers.len() > 1 && self.worktree_project().is_none()
+    }
+
+    fn hints(&self) -> Vec<FooterHint> {
+        vec![
+            FooterHint { title: "machines".into(), label: "tab".into(), group: None },
+            FooterHint { title: "jump".into(), label: "alt+1-9".into(), group: None },
+        ]
+    }
+
     fn no_match(&self) -> String {
         let Some(tui) = self.tui() else { return String::new() };
         let state = self.state.borrow();
-        if let OpenView::Worktrees(_) = state.view {
+        if let OpenView::Worktrees(..) = state.view {
             return if state.worktrees.is_none() { "Loading worktrees…" } else { "No matching worktrees" }.into();
         }
         if state.recent.is_none() || state.projects.is_none() {
@@ -517,149 +633,145 @@ impl Open {
     }
 
     fn options(&self) -> Vec<SelectOption<Target>> {
-        match self.worktree_project() {
-            Some(id) => self.worktree_options(&id),
-            None => self.project_view_options(),
+        if let Some((server, id)) = self.worktree_project() {
+            return self.worktree_options(server, &id);
         }
-    }
-
-    fn project_view_options(&self) -> Vec<SelectOption<Target>> {
         let Some(tui) = self.tui() else { return Vec::new() };
-        let theme = dialog_theme(&tui);
-        let state = self.state.borrow();
-        let home = home();
-        let width = u32::from(tui.app.size().0).saturating_sub(2).min(DialogSize::Large.width());
-        let content = select::content_width(width) as i64;
-        let now = now_ms();
-        let tabs: HashSet<String> = tui.tabs.open_ids(&tui).into_iter().collect();
-        let current = tui.tabs.current(&tui);
-        let mut options: Vec<SelectOption<Target>> = tui.data.read(|store| {
-            let mut seen = HashSet::new();
-            let matched = state
-                .matched
-                .as_ref()
-                .filter(|matched| crate::features::session_links::parse_id(&state.filter) == Some(matched.id.as_str()));
-            let mut sessions: Vec<&SessionInfo> = store
-                .sessions()
-                .into_iter()
-                .chain(state.sessions.iter())
-                .chain(matched)
-                .filter(|session| {
-                    let exact = Some(&session.id) == matched.map(|matched| &matched.id);
-                    if (session.parent_id.is_some() && !exact) || seen.contains(&session.id) {
-                        return false;
-                    }
-                    if session.time.archived.is_some() && !exact {
-                        return false;
-                    }
-                    seen.insert(session.id.clone());
-                    true
-                })
-                .collect();
-            // Each mark walks the session's whole family, so it is read once per session, not per comparison.
-            let marks: HashMap<&SessionID, Option<char>> =
-                sessions.iter().map(|session| (&session.id, attention(store, &session.id))).collect();
-            sessions.sort_by(|a, b| {
-                let (x, y) = (marks[&a.id].is_some(), marks[&b.id].is_some());
-                y.cmp(&x).then(b.time.updated.total_cmp(&a.time.updated))
-            });
-            // With an empty query the recents leave out open tabs, which the strip shows, unless a
-            // background tab awaits input; typing searches every session.
-            let candidates: Vec<&SessionInfo> = sessions
-                .iter()
-                .copied()
-                .filter(|session| {
-                    !tabs.contains(&session.id.0)
-                        || (marks[&session.id].is_some() && current.as_deref() != Some(session.id.0.as_str()))
-                })
-                .collect();
-            let attention_count = candidates.iter().filter(|session| marks[&session.id].is_some()).count();
-            let recent: Vec<&SessionInfo> = if state.filter.trim().is_empty() {
-                candidates.into_iter().take(RECENT_LIMIT.max(attention_count)).collect()
-            } else {
-                sessions
-            };
-            recent
-                .into_iter()
-                .map(|session| {
-                    let label = session_label(session, store.project(&session.project_id));
-                    let mark = marks[&session.id];
-                    let mut option = SelectOption::new(title(session), Target::Session(session.id.clone()))
-                        .search_text(format!("{} {}", session.id.0, session.location.directory.0))
-                        .category(if tui.servers.len() > 1 {
-                            let project = project_label(store.project(&session.project_id), session);
-                            format!("{} · {project}", tui.servers.label(tui.servers.active()))
-                        } else {
-                            "Sessions".to_owned()
-                        })
-                        .footer(format!(
-                            "{}{}",
-                            if label.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{} · ", select::truncate(&label, 30))
-                            },
-                            time_ago(now, session.time.updated)
-                        ));
-                    let accent = theme.accent().step(200);
-                    let tab: Option<Gutter> = tabs
-                        .contains(&session.id.0)
-                        .then(|| Rc::new(move |app: &App, _: Color| Text::new(app, "▪").fg(accent).as_any()) as Gutter);
-                    option.gutter = status_gutter(&theme, mark, mark.is_none() && running(store, &session.id), tab);
-                    option
-                })
-                .collect()
-        });
-
-        let active_server = tui.servers.active();
-        options.extend(
-            (0..tui.servers.len())
-                .filter(|server| *server != active_server)
-                .flat_map(|server| server_options(&tui, server, &state, &theme, now)),
-        );
-
-        let active = crate::features::location::active(&tui);
-        let current = active.directory.as_str();
-        let (projects, current_project) = tui.data.read(|store| {
-            let info = store.location(Some(&active)).and_then(|data| data.info.as_ref());
-            let projects: Vec<_> = store.projects().into_iter().cloned().collect();
-            (projects, info.map(|info| info.project.canonical.0.clone()))
-        });
-        let current_project = current_project.as_deref();
-        let mut canonicals = HashSet::new();
-        for project in projects
-            .iter()
-            .filter(|project| project.canonical.as_str() != "/")
-            .filter(|project| canonicals.insert(project.canonical.0.clone()))
-        {
-            let directory = project.canonical.as_str();
-            let title = project_name(Some(project)).unwrap_or_else(|| basename(directory).into());
-            let footer = abbreviate_home(directory, &home);
-            let git = project.vcs.as_ref().is_some_and(|vcs| vcs.as_str() == "git");
-            let width = content - title.width() as i64 - if git { 2 } else { 0 };
-            let mut option = SelectOption::new(
-                title,
-                Target::Project { directory: directory.to_owned(), project_id: git.then(|| project.id.clone()) },
-            )
-            .footer(format!("{}{}", truncate_file_path(&footer, width), if git { " →" } else { "" }))
-            .search_text(format!("{footer} {}", project_name(Some(project)).unwrap_or_default()))
-            .category("Projects");
-            if directory == current || Some(directory) == current_project {
-                option.gutter = Some(selected_mark(theme.text.formfield.selected));
-            }
-            options.push(option);
+        if tui.servers.len() <= 1 {
+            let (sessions, projects) = self.server_rows(&tui, tui.servers.active(), false);
+            return sessions.into_iter().map(|row| row.2).chain(projects).collect();
         }
+        let machine = self.state.borrow().machine;
+        let Some(server) = machine else {
+            let mut sessions = Vec::new();
+            let mut projects = Vec::new();
+            for server in 0..tui.servers.len() {
+                let (rows, server_projects) = self.server_rows(&tui, server, true);
+                sessions.extend(rows);
+                projects.extend(server_projects);
+            }
+            // Attention first, then the most recently updated.
+            sessions.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+            return sessions.into_iter().map(|row| row.2).chain(projects).collect();
+        };
+        let (rows, projects) = self.server_rows(&tui, server, false);
+        let mut options: Vec<SelectOption<Target>> = rows.into_iter().map(|row| row.2).collect();
+        let filtering = !self.state.borrow().filter.trim().is_empty();
+        if options.is_empty() && !filtering && server != tui.servers.active() {
+            let state = self.state.borrow();
+            let failed = state.others_read.get(&server) == Some(&Some(false));
+            let message = match (tui.servers.status(server), failed) {
+                (Status::SignedOut, _) => "Signed out",
+                (Status::Offline, _) | (_, true) => "Offline",
+                (Status::Connecting, false) => "Connecting…",
+                (Status::Connected, false) => "No recent sessions",
+            };
+            options.push(
+                SelectOption::new(message, Target::Server { server, session: None })
+                    .category("Sessions")
+                    .footer(String::new()),
+            );
+        }
+        options.extend(projects);
         options
     }
 
-    fn worktree_options(&self, id: &ProjectID) -> Vec<SelectOption<Target>> {
+    /// One server's rows as the single-server dialog lists them: its sessions, attention first, then its projects.
+    /// `labelled` adds the server's label to the session footers and search text and to the project footers (the All tab).
+    fn server_rows(&self, tui: &Tui, server: usize, labelled: bool) -> (Vec<SessionRow>, Vec<SelectOption<Target>>) {
+        let theme = dialog_theme(tui);
+        let state = self.state.borrow();
+        let now = now_ms();
+        let active = server == tui.servers.active();
+        let tabs: HashSet<String> = if active { tui.tabs.open_ids(tui).into_iter().collect() } else { HashSet::new() };
+        let current = if active { tui.tabs.current(tui) } else { None };
+        let cached;
+        let recent: &[SessionInfo] = if active {
+            &state.sessions
+        } else {
+            cached = RECENT.with(|recent| recent.borrow().get(&server).cloned().unwrap_or_default());
+            &cached
+        };
+        let matched = state.matched.as_ref().filter(|matched| {
+            active && crate::features::session_links::parse_id(&state.filter) == Some(matched.id.as_str())
+        });
+        let filtering = !state.filter.trim().is_empty();
+        let tag = labelled.then(|| tui.servers.label(server));
+        let rows = tui
+            .servers
+            .store(server)
+            .map(|data| {
+                data.read(|store| {
+                    let mut seen = HashSet::new();
+                    let mut sessions: Vec<&SessionInfo> = store
+                        .sessions()
+                        .into_iter()
+                        .chain(recent.iter())
+                        .chain(matched)
+                        .filter(|session| {
+                            let exact = Some(&session.id) == matched.map(|matched| &matched.id);
+                            if (session.parent_id.is_some() && !exact) || seen.contains(&session.id) {
+                                return false;
+                            }
+                            if session.time.archived.is_some() && !exact {
+                                return false;
+                            }
+                            seen.insert(session.id.clone());
+                            true
+                        })
+                        .collect();
+                    // Each mark walks the session's whole family, so it is read once per session, not per comparison.
+                    let marks: HashMap<&SessionID, Option<char>> =
+                        sessions.iter().map(|session| (&session.id, attention(store, &session.id))).collect();
+                    sessions.sort_by(|a, b| {
+                        let (x, y) = (marks[&a.id].is_some(), marks[&b.id].is_some());
+                        y.cmp(&x).then(b.time.updated.total_cmp(&a.time.updated))
+                    });
+                    // With an empty query the recents leave out open tabs, which the strip shows, unless a
+                    // background tab awaits input; typing searches every session.
+                    let candidates: Vec<&SessionInfo> = sessions
+                        .iter()
+                        .copied()
+                        .filter(|session| {
+                            !tabs.contains(&session.id.0)
+                                || (marks[&session.id].is_some() && current.as_deref() != Some(session.id.0.as_str()))
+                        })
+                        .collect();
+                    let attention_count = candidates.iter().filter(|session| marks[&session.id].is_some()).count();
+                    let listed: Vec<&SessionInfo> = if filtering {
+                        sessions
+                    } else {
+                        candidates.into_iter().take(RECENT_LIMIT.max(attention_count)).collect()
+                    };
+                    listed
+                        .into_iter()
+                        .map(|session| {
+                            let mark = marks[&session.id];
+                            let target = if active {
+                                Target::Session(session.id.clone())
+                            } else {
+                                Target::Server { server, session: Some(session.id.clone()) }
+                            };
+                            let option =
+                                session_option(&theme, store, session, target, tag, tabs.contains(&session.id.0), now);
+                            (mark.is_some(), session.time.updated, option)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        (rows, project_rows(tui, server, labelled))
+    }
+
+    fn worktree_options(&self, server: usize, id: &ProjectID) -> Vec<SelectOption<Target>> {
         let Some(tui) = self.tui() else { return Vec::new() };
         let theme = dialog_theme(&tui);
         let state = self.state.borrow();
-        let Some(project) = tui.data.read(|store| store.project(id).cloned()) else { return Vec::new() };
+        let Some(data) = tui.servers.store(server) else { return Vec::new() };
+        let Some(project) = data.read(|store| store.project(id).cloned()) else { return Vec::new() };
         let canonical = project.canonical.as_str();
-        let current = crate::features::location::active(&tui).directory;
-        let current = current.as_str();
+        let location = current_location(&tui, server, data);
+        let current = location.directory.as_str();
         let home = home();
         let mut directories: Vec<&str> = vec![canonical];
         directories.extend(state.worktrees.iter().flatten().map(String::as_str));
@@ -692,7 +804,7 @@ impl Open {
                 let pad = (width as usize).saturating_sub(footer.width());
                 let mut option = SelectOption::new(
                     title(directory),
-                    Target::Project { directory: directory.to_owned(), project_id: None },
+                    Target::Project { server, directory: directory.to_owned(), project_id: None },
                 )
                 .footer(format!("{footer}{}", " ".repeat(pad)));
                 if directory == current {
@@ -712,17 +824,18 @@ impl Open {
         }
     }
 
+    /// `right` on a project with worktrees opens its drill-down.
     fn show_worktrees(self: &Rc<Self>) {
         let selected = self.select.borrow().as_ref().and_then(Select::selected).map(|option| option.value);
-        let Some(Target::Project { directory, project_id: Some(id) }) = selected else { return };
+        let Some(Target::Project { server, directory, project_id: Some(id) }) = selected else { return };
         let back = self.snapshot();
         self.state.borrow_mut().back = Some(back);
         let open = self.clone();
         self.defer(move || {
             open.build(Selection {
-                view: OpenView::Worktrees(id),
+                view: OpenView::Worktrees(server, id),
                 filter: String::new(),
-                selected: Some(Target::Project { directory, project_id: None }),
+                selected: Some(Target::Project { server, directory, project_id: None }),
             })
         });
     }
@@ -734,9 +847,9 @@ impl Open {
     }
 
     fn new_worktree(self: &Rc<Self>) {
-        let Some(id) = self.worktree_project() else { return };
+        let Some((server, id)) = self.worktree_project() else { return };
         let previous = self.snapshot();
-        let title = format!("{} / New worktree", self.project_title(&id));
+        let title = format!("{} / New worktree", self.project_title(server, &id));
         let open = self.clone();
         self.defer(move || {
             let Some(tui) = open.tui() else { return };
@@ -765,8 +878,11 @@ impl Open {
                             busy_text: Some("Creating worktree…".into()),
                             on_cancel: Some(Rc::new(cancel.clone())),
 
-                            on_confirm: Some(Rc::new(bind!(weak, |open, value: &str| open
-                                .create_worktree(id.clone(), value.trim().to_owned())))),
+                            on_confirm: Some(Rc::new(bind!(weak, |open, value: &str| open.create_worktree(
+                                server,
+                                id.clone(),
+                                value.trim().to_owned()
+                            )))),
                             ..PromptProps::default()
                         },
                     );
@@ -783,11 +899,11 @@ impl Open {
         });
     }
 
-    fn create_worktree(self: &Rc<Self>, id: ProjectID, name: String) {
+    fn create_worktree(self: &Rc<Self>, server: usize, id: ProjectID, name: String) {
         let Some(tui) = self.tui() else { return };
         let Some(prompt) = self.prompt.borrow().clone() else { return };
         prompt.set_busy(true);
-        let client = tui.data.client().clone();
+        let client = tui.servers.client(server).clone();
         let input = WorktreeCreateInput {
             project_id: id,
             name: (!name.is_empty()).then_some(name),
@@ -802,10 +918,7 @@ impl Open {
                 match result {
                     Ok(created) => {
                         tui.dialogs.clear();
-                        crate::features::location::navigate_home(
-                            &tui,
-                            Some(opencode_store::Location::new(created.directory.0)),
-                        );
+                        open_directory(&tui, server, created.directory.0);
                     }
                     Err(error) => {
                         current.set_busy(false);
@@ -827,9 +940,7 @@ impl Open {
                 Target::Server { server, session } => {
                     crate::servers::switch(&tui, server, session.map_or(Route::Home, |id| Route::Session { id }))
                 }
-                Target::Project { directory, .. } => {
-                    crate::features::location::navigate_home(&tui, Some(opencode_store::Location::new(directory)))
-                }
+                Target::Project { server, directory, .. } => open_directory(&tui, server, directory),
             }
         }));
     }
@@ -842,59 +953,113 @@ impl Open {
     }
 }
 
-/// The recent sessions of another connected server, or one placeholder row while it lists none.
-fn server_options(tui: &Tui, server: usize, state: &State, theme: &Theme, now: f64) -> Vec<SelectOption<Target>> {
-    let label = tui.servers.label(server);
-    let cached = RECENT.with(|recent| recent.borrow().get(&server).cloned().unwrap_or_default());
-    let listed = tui.servers.store(server).map(|data| {
-        data.read(|store| {
-            let mut seen = HashSet::new();
-            let mut sessions: Vec<&SessionInfo> = store
-                .sessions()
-                .into_iter()
-                .chain(cached.iter())
-                .filter(|session| session.parent_id.is_none() && session.time.archived.is_none())
-                .filter(|session| seen.insert(session.id.clone()))
-                .collect();
-            let marks: HashMap<&SessionID, Option<char>> =
-                sessions.iter().map(|session| (&session.id, attention(store, &session.id))).collect();
-            sessions.sort_by(|a, b| {
-                let (x, y) = (marks[&a.id].is_some(), marks[&b.id].is_some());
-                y.cmp(&x).then(b.time.updated.total_cmp(&a.time.updated))
-            });
-            let recent: Vec<&SessionInfo> = if state.filter.trim().is_empty() {
-                sessions.into_iter().take(RECENT_LIMIT).collect()
-            } else {
-                sessions
-            };
-            recent
-                .into_iter()
-                .map(|session| {
-                    let mark = marks[&session.id];
-                    let project = project_label(store.project(&session.project_id), session);
-                    let mut option =
-                        SelectOption::new(title(session), Target::Server { server, session: Some(session.id.clone()) })
-                            .search_text(format!("{} {}", session.id.0, session.location.directory.0))
-                            .category(format!("{label} · {project}"))
-                            .footer(time_ago(now, session.time.updated));
-                    option.gutter = status_gutter(theme, mark, mark.is_none() && running(store, &session.id), None);
-                    option
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    let listed = listed.unwrap_or_default();
-    if !listed.is_empty() {
-        return listed;
+/// The machine tabs in order: All, then each server by index.
+fn machine_tabs(tui: &Tui) -> Vec<Option<usize>> {
+    std::iter::once(None).chain((0..tui.servers.len()).map(Some)).collect()
+}
+
+/// The status glyph and colour a machine tab shows before its label. A connected server shows none.
+fn machine_mark(tui: &Tui, theme: &Theme, machine: Option<usize>) -> Option<(&'static str, Color)> {
+    let server = machine?;
+    match tui.servers.status(server) {
+        Status::Connected => None,
+        Status::SignedOut => Some(("◌", theme.text.feedback.warning.base)),
+        Status::Connecting | Status::Offline => Some(("◌", theme.text.muted)),
     }
-    let failed = state.others_read.get(&server) == Some(&Some(false));
-    let message = match (tui.servers.status(server), failed) {
-        (Status::SignedOut, _) => "Signed out",
-        (Status::Offline, _) | (_, true) => "Offline",
-        (Status::Connecting, false) => "Connecting…",
-        (Status::Connected, false) => "No recent sessions",
-    };
-    vec![SelectOption::new(message, Target::Server { server, session: None }).category(label).footer(String::new())]
+}
+
+/// The label each tab shows in `room` cells, where `fixed` is each tab's width besides its label. When the tabs fit,
+/// each shows its full label. Otherwise the active tab keeps its full label, and the room left over is split evenly
+/// among the other tabs, each label cut with `…` to its share.
+fn fit_labels(labels: &[String], fixed: &[usize], active: usize, room: usize) -> Vec<String> {
+    let widths: Vec<usize> = labels.iter().map(|label| string_width(label)).collect();
+    let total: usize = fixed.iter().zip(&widths).map(|(cost, width)| cost + width).sum();
+    if total <= room {
+        return labels.to_vec();
+    }
+    let others: usize = fixed.iter().enumerate().filter(|(index, _)| *index != active).map(|(_, cost)| cost).sum();
+    let share = room.saturating_sub(fixed[active] + widths[active] + others) / (labels.len() - 1);
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| if index == active { label.clone() } else { truncate_width(label, share.max(1)) })
+        .collect()
+}
+
+/// Tab and shift+tab (or ctrl+pagedown and ctrl+pageup) step through the machine tabs, alt+1 to alt+9 jump to one.
+fn machine_commands(weak: Weak<Open>) -> Vec<TuiCommand> {
+    let mut commands = vec![
+        TuiCommand::inline("tab", bind!(weak, |open, _, _| open.step_machine(1))).title("Next machine").group("Dialog"),
+        TuiCommand::inline("ctrl+pagedown", bind!(weak, |open, _, _| open.step_machine(1)))
+            .title("Next machine")
+            .group("Dialog"),
+        TuiCommand::inline("shift+tab", bind!(weak, |open, _, _| open.step_machine(-1)))
+            .title("Previous machine")
+            .group("Dialog"),
+        TuiCommand::inline("ctrl+pageup", bind!(weak, |open, _, _| open.step_machine(-1)))
+            .title("Previous machine")
+            .group("Dialog"),
+    ];
+    commands.extend((1..=9).map(|number| {
+        TuiCommand::inline(format!("alt+{number}"), bind!(weak, |open, _, _| open.jump_machine(number)))
+            .title(format!("Machine {number}"))
+            .group("Dialog")
+    }));
+    commands
+}
+
+/// The projects of the store of `server`, each opening its directory, or its worktrees when it is a git project.
+/// `labelled` prefixes each footer with the server's label (the All tab).
+fn project_rows(tui: &Tui, server: usize, labelled: bool) -> Vec<SelectOption<Target>> {
+    let Some(data) = tui.servers.store(server) else { return Vec::new() };
+    let theme = dialog_theme(tui);
+    let home = home();
+    let width = u32::from(tui.app.size().0).saturating_sub(2).min(DialogSize::Large.width());
+    let content = select::content_width(width) as i64;
+    let location = current_location(tui, server, data);
+    let current = location.directory.as_str();
+    let (projects, current_project) = data.read(|store| {
+        let info = store.location(Some(&location)).and_then(|data| data.info.as_ref());
+        let projects: Vec<_> = store.projects().into_iter().cloned().collect();
+        (projects, info.map(|info| info.project.canonical.0.clone()))
+    });
+    let current_project = current_project.as_deref();
+    let prefix = if labelled { format!("{} · ", tui.servers.label(server)) } else { String::new() };
+    let mut canonicals = HashSet::new();
+    let mut options = Vec::new();
+    for project in projects
+        .iter()
+        .filter(|project| project.canonical.as_str() != "/")
+        .filter(|project| canonicals.insert(project.canonical.0.clone()))
+    {
+        let directory = project.canonical.as_str();
+        let title = project_name(Some(project)).unwrap_or_else(|| basename(directory).into());
+        let footer = abbreviate_home(directory, &home);
+        let git = project.vcs.as_ref().is_some_and(|vcs| vcs.as_str() == "git");
+        let width = content - title.width() as i64 - prefix.width() as i64 - if git { 2 } else { 0 };
+        let mut option = SelectOption::new(
+            title,
+            Target::Project { server, directory: directory.to_owned(), project_id: git.then(|| project.id.clone()) },
+        )
+        .footer(format!("{prefix}{}{}", truncate_file_path(&footer, width), if git { " →" } else { "" }))
+        .search_text(format!("{footer} {}", project_name(Some(project)).unwrap_or_default()))
+        .category("Projects");
+        if directory == current || Some(directory) == current_project {
+            option.gutter = Some(selected_mark(theme.text.formfield.selected));
+        }
+        options.push(option);
+    }
+    options
+}
+
+/// Opens `directory` on `server`, switching to that server first when it is not the active one.
+fn open_directory(tui: &Tui, server: usize, directory: String) {
+    if server != tui.servers.active() {
+        crate::servers::switch(tui, server, Route::Home);
+    }
+    if tui.servers.active() == server {
+        crate::features::location::navigate_home(tui, Some(opencode_store::Location::new(directory)));
+    }
 }
 
 fn recent_input() -> SessionListInput {
@@ -911,13 +1076,42 @@ fn selected_mark(color: Color) -> Gutter {
     Rc::new(move |app: &App, _: Color| Text::new(app, "●").fg(color).as_any())
 }
 
-/// The project's name, or the basename of the session's directory when the project has none.
-fn project_label(project: Option<&Project>, session: &SessionInfo) -> String {
-    project_name(project).unwrap_or_else(|| basename(session.location.directory.as_str()).to_owned())
-}
-
 fn home() -> String {
     opencode_local::paths::home()
+}
+
+/// The location a server's rows are listed for: the active server's current one, or a parked server's default.
+fn current_location(tui: &Tui, server: usize, data: &opencode_store::Data) -> opencode_store::Location {
+    if server == tui.servers.active() {
+        return crate::features::location::active(tui);
+    }
+    data.read(|store| store.default_location().clone())
+}
+
+/// One session row of the Projects view and of the machine tabs. `server`, the All tab's label, prefixes the footer and
+/// joins the search text.
+fn session_option(
+    theme: &Theme,
+    store: &opencode_store::state::State,
+    session: &SessionInfo,
+    target: Target,
+    server: Option<&str>,
+    in_tab: bool,
+    now: f64,
+) -> SelectOption<Target> {
+    let mark = attention(store, &session.id);
+    let label = session_label(session, store.project(&session.project_id));
+    let label = if label.is_empty() { String::new() } else { format!("{} · ", select::truncate(&label, 30)) };
+    let footer_server = server.map(|server| format!("{server} · ")).unwrap_or_default();
+    let footer = format!("{footer_server}{label}{}", time_ago(now, session.time.updated));
+    let search_suffix = server.map(|server| format!(" {server}")).unwrap_or_default();
+    let search = format!("{} {}{search_suffix}", session.id.0, session.location.directory.0);
+    let accent = theme.accent().step(200);
+    let tab: Option<Gutter> =
+        in_tab.then(|| Rc::new(move |app: &App, _: Color| Text::new(app, "▪").fg(accent).as_any()) as Gutter);
+    let mut option = SelectOption::new(title(session), target).search_text(search).category("Sessions").footer(footer);
+    option.gutter = status_gutter(theme, mark, mark.is_none() && running(store, &session.id), tab);
+    option
 }
 
 fn time_ago(now: f64, timestamp: f64) -> String {

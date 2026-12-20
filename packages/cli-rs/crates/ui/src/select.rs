@@ -287,6 +287,8 @@ pub struct SelectProps<T> {
     pub section_navigation: bool,
     /// Content before the footer's secondary actions.
     pub footer: Option<AnyWidget>,
+    /// Drawn between the title and the search input, such as the open dialog's machine tabs.
+    pub header: Option<AnyWidget>,
     /// No footer while `footer` is hidden and no action shows, as for TS `footer={shown ? … : undefined}`. Call
     /// [`Select::refresh_footer`] after showing or hiding it.
     pub collapse_footer: bool,
@@ -332,6 +334,7 @@ impl<T: Clone + 'static> SelectProps<T> {
             focus_current: true,
             section_navigation: false,
             footer: None,
+            header: None,
             collapse_footer: false,
             clipped_description_detail: false,
         }
@@ -603,6 +606,9 @@ pub fn select<T: Clone + PartialEq + 'static>(cx: &Rc<DialogCx>, props: SelectPr
                     ..HeaderProps::default()
                 },
             ));
+            if let Some(extra) = &props.header {
+                head.add(&View::new(app).padding_edge(Edge::Top, 1).child(extra));
+            }
             if let Some(input) = &input {
                 head.add(&View::new(app).padding_edge(Edge::Top, 1).child(input));
             }
