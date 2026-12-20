@@ -226,10 +226,13 @@ fn saved_servers(
         .collect()
 }
 
-/// A remote server may not see the client's working directory; fall back to the server's directory.
+/// A remote server may not see the client's working directory, or may never answer for it; fall back to the server's
+/// directory.
 async fn server_directory(client: &Client, directory: &str) -> error::Result<String> {
     let location = Some(LocationQueryInput { directory: Some(directory.to_owned()) });
-    if let Ok(listed) = client.file_list(&FileListInput { location, path: None }).await {
+    if let Ok(Ok(listed)) =
+        tokio::time::timeout(connect::SERVER_TIMEOUT, client.file_list(&FileListInput { location, path: None })).await
+    {
         return Ok(listed.location.directory.0);
     }
     let info =
@@ -250,7 +253,7 @@ mod tests {
 
     fn directory(routes: Vec<Route>) -> String {
         let client = Client::with_transport("http://opencode.local", Arc::new(Memory::new(routes))).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         runtime.block_on(super::server_directory(&client, "/project/")).unwrap()
     }
 
@@ -293,5 +296,10 @@ mod tests {
             vec![Route::json("GET", "/api/fs/list", 200, &listed), Route::json("GET", "/api/location", 200, &location)];
         assert_eq!(directory(both), "/project");
         assert_eq!(directory(vec![Route::json("GET", "/api/location", 200, &location)]), "/remote");
+        let held = vec![
+            Route::json("GET", "/api/fs/list", 200, &listed).held(),
+            Route::json("GET", "/api/location", 200, &location),
+        ];
+        assert_eq!(directory(held), "/remote");
     }
 }
