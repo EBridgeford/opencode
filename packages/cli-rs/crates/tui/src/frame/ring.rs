@@ -547,6 +547,7 @@ mod tests {
                 continue_: false,
                 events: false,
                 builtins: Vec::new(),
+                servers: Vec::new(),
             };
             let tui = crate::app::mount(&app, deps);
             (app, tui)

@@ -140,7 +140,7 @@ pub fn write_json_atomic(file: &Path, value: &Value) -> io::Result<()> {
     write_text_atomic(file, &jsonc::stringify(value))
 }
 
-/// [`write_json_atomic`] for any text.
+/// [`write_json_atomic`] for any text, owner-only (0600) on unix as desktop keeps its store.
 pub fn write_text_atomic(file: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
@@ -148,6 +148,8 @@ pub fn write_text_atomic(file: &Path, text: &str) -> io::Result<()> {
     let temp = PathBuf::from(format!("{}.{}.{}.tmp", file.display(), std::process::id(), crate::id::v4()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     busy::replace(file, &temp, &options, text.as_bytes())
 }
 

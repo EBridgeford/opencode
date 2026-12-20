@@ -291,7 +291,7 @@ impl Pip {
     fn load(self: &Rc<Self>, tui: &Rc<Tui>) {
         let sources = files::Sources {
             files: tui.media.files.clone(),
-            local_server: tui.startup.args.local,
+            local_server: tui.servers.local(),
             client: tui.data.client().clone(),
         };
         let weak = Rc::downgrade(self);

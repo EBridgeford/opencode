@@ -258,6 +258,7 @@ pub fn model(provider: &str, id: &str, name: &str) -> Value {
 pub fn deps(transport: Arc<dyn Transport>) -> Deps {
     Deps {
         client: Client::with_transport("http://opencode.local", transport).unwrap(),
+        servers: Vec::new(),
         directory: DIRECTORY.into(),
         config: config(Info::default()),
         roots: None,

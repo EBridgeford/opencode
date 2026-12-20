@@ -1,7 +1,7 @@
 //! The TUI shell, route lifecycle, and application keymap.
 
 use opencode_api::client::Client;
-use opencode_api::events::{self, Connection};
+use opencode_api::events;
 use opencode_local::cli_config::{CliConfig, Info, Resolved, ThemeMode as ConfigMode};
 use opencode_local::paths::Paths;
 use opencode_local::storage::Storage;
@@ -29,6 +29,8 @@ pub struct Deps {
     /// Renderer plugins in registration order: Mermaid, then LaTeX. The shell receives them from the caller to avoid
     /// depending on the renderers.
     pub builtins: Vec<opencode_plugin::Builtin>,
+    /// The servers to stay connected to besides `client`'s ([`crate::servers`]).
+    pub servers: Vec<crate::servers::Server>,
 }
 
 pub struct Roots {
@@ -51,17 +53,19 @@ pub struct Tui {
     pub app: App,
     pub router: opencode_plugin::interact::Router,
     pub plugin_overlays: View,
-    pub data: Data,
+    /// The active server's store.
+    pub data: crate::servers::Active<Data>,
+    pub servers: Rc<crate::servers::Servers>,
     pub keymap: Rc<DialogKeymap>,
     pub dialogs: Dialogs,
     pub toasts: Toasts,
     pub theme: RefCell<ThemeState>,
-    pub directory: String,
+    pub directory: crate::servers::Active<String>,
     /// The prompt textarea with edit bindings. `textarea_enabled` also requires focus.
     pub textarea: Rc<RefCell<Option<Textarea>>>,
     pub prompt: crate::prompt::editor::Shared,
     pub settings: crate::dialogs::settings::Live,
-    pub local: Rc<crate::local::Local>,
+    pub local: crate::servers::Active<Rc<crate::local::Local>>,
     pub startup: Startup,
     pub plugins: crate::plugins::host::Plugins,
     pub(crate) reads: crate::plugins::host::Reads,
@@ -112,7 +116,6 @@ pub struct Tui {
     /// [`Tui::hold_sync`].
     held: Cell<bool>,
     followers: RefCell<Vec<Follower>>,
-    connection: RefCell<Option<Connection>>,
     pub(crate) layers: RefCell<Vec<Disposer>>,
     this: Weak<Tui>,
 }
@@ -128,11 +131,11 @@ struct Files {
     cache: std::path::PathBuf,
 }
 
-/// Posted when the store has mail to drain; at most one is queued.
-struct StoreMail;
+/// Posted when a server's store has mail to drain; at most one per store is queued.
+struct StoreMail(usize);
 
 #[derive(Clone)]
-struct StatusChanged(events::State);
+struct StatusChanged(usize, events::State);
 
 impl Tui {
     /// `useRichMedia`: the `rich_media` feature flag, resolved from this TUI's config, channel and `OPENCODE_FLAGS`.
@@ -185,8 +188,10 @@ impl Tui {
         self.settings.config()
     }
 
+    /// The TUI storage, which keeps the active server's tabs and terminal selections.
     pub fn storage(&self) -> Option<Storage> {
-        self.files.as_ref().and_then(|files| files.storage.clone())
+        let storage = self.files.as_ref().and_then(|files| files.storage.clone())?;
+        Some(storage.with_server(self.servers.storage_key()))
     }
 
     pub fn state_dir(&self) -> Option<std::path::PathBuf> {
@@ -199,7 +204,7 @@ impl Tui {
 
     /// The event connection's state while it is open.
     pub fn connection_watch(&self) -> Option<tokio::sync::watch::Receiver<events::State>> {
-        self.connection.borrow().as_ref().map(Connection::watch)
+        self.servers.connection_watch()
     }
 
     /// The page theme the views paint in, shared: it changes in place on a theme switch, before the views restyle.
@@ -337,6 +342,15 @@ impl Tui {
     #[doc(hidden)]
     pub fn synced(&self) -> bool {
         self.seen.get() == self.data.revision()
+    }
+
+    /// Takes the store of the server that just became active: its changes so far are history the views mount with,
+    /// and its events now reach the TUI.
+    pub(crate) fn server_switched(&self) {
+        let mut dirty = self.dirty.take();
+        self.seen.set(self.data.take_changes(&mut dirty));
+        self.dirty.set(dirty);
+        crate::features::events::server_switched(self);
     }
 
     /// Syncs the views with the store's changes at the end of this turn, once for all the store's writes until then.
@@ -560,30 +574,24 @@ pub fn mount(app: &App, deps: Deps) -> Rc<Tui> {
 pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     let runtime = app.runtime();
     let _guard = runtime.enter();
-    let proxy = app.proxy();
     let flag_channel = deps.roots.as_ref().map_or_else(|| "test".to_owned(), |roots| roots.storage_channel.clone());
     let flag_overrides = args.flags.clone();
     let rich_media = crate::media::rich_media(&deps.config.info, &flag_channel, flag_overrides.as_deref());
-    let data = Data::new(
+    let data = store(
+        app,
+        0,
         deps.client.clone(),
         Options {
             directory: deps.directory.clone(),
             omit_tool_file_data: !crate::media::transcript_media(&deps.config.info, rich_media),
             ..Options::default()
         },
-        runtime.clone(),
-        move || match proxy.send(StoreMail) {
-            Ok(()) => Ok(()),
-            Err(ProxyError::Full) => Err(Unwoken::Busy),
-            Err(ProxyError::Closed) => Err(Unwoken::Gone),
-        },
     );
     let files = deps.roots.as_ref().map(|roots| Files {
         config: CliConfig::new(&roots.paths),
         storage: Storage::new(&roots.paths.state, &roots.storage_channel)
             .inspect_err(|error| log::warn!("TUI storage is unavailable: {error}"))
-            .ok()
-            .map(|storage| storage.with_server(args.storage_key.clone())),
+            .ok(),
         state: roots.paths.state.clone(),
         cache: roots.paths.cache.clone(),
     });
@@ -635,23 +643,45 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     opencode_tui_ui::root::add(app, &plugin_overlays);
     let local_files = deps.roots.as_ref().map(|roots| crate::local::Files {
         state: roots.paths.state.clone(),
-        storage: files.as_ref().and_then(|files| files.storage.clone()),
+        storage: files
+            .as_ref()
+            .and_then(|files| files.storage.clone())
+            .map(|storage| storage.with_server(args.storage_key.clone())),
     });
+    let launch = crate::servers::Server {
+        label: match args.local {
+            // Desktop's name for this machine's server.
+            true => "This computer".to_owned(),
+            false => opencode_local::servers::address(deps.client.base_url().as_str().trim_end_matches('/')).to_owned(),
+        },
+        client: deps.client.clone(),
+        storage_key: args.storage_key.clone(),
+        local: args.local,
+    };
+    let servers = crate::servers::Servers::new(launch, data.clone(), deps.directory, deps.servers);
 
     let plugins = crate::plugins::host::registry(&deps.config.info, deps.builtins);
     let settings =
         crate::dialogs::settings::Live::new(deps.config, args.auto, files.as_ref().map(|files| files.config.clone()));
     let tui = Rc::new_cyclic(|this: &Weak<Tui>| Tui {
-        local: crate::local::Local::new(app, data.clone(), dialogs.clone(), toasts.clone(), local_files, this.clone()),
+        local: servers.selections(crate::local::Local::new(
+            app,
+            data,
+            dialogs.clone(),
+            toasts.clone(),
+            local_files,
+            this.clone(),
+        )),
         app: app.clone(),
         router: Default::default(),
         plugin_overlays,
-        data,
+        data: servers.data(),
+        directory: servers.directory(),
+        servers,
         keymap,
         dialogs,
         toasts,
         theme: RefCell::new(theme),
-        directory: deps.directory,
         textarea,
         prompt: crate::prompt::editor::Shared::new(app, deps.roots.as_ref().map(|roots| roots.paths.state.clone())),
         settings,
@@ -690,7 +720,6 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         dirty: Cell::default(),
         held: Cell::new(false),
         followers: RefCell::default(),
-        connection: RefCell::new(None),
         layers: RefCell::new(Vec::new()),
         this: this.clone(),
     });
@@ -736,10 +765,10 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     }
     drop(held);
     // Start route reads before the event stream to avoid reading active sessions twice.
-    let status = deps.events.then(|| connect(&tui));
-    if let Some(status) = status {
-        pump(&tui.app, status);
+    if deps.events {
+        connect(&tui, 0, &tui.data);
     }
+    crate::servers::connect(&tui, deps.events);
     crate::features::highlights::install(&tui, deps.continue_);
     crate::features::devtools::mount(&tui, &shell);
     crate::media::install(&tui);
@@ -1064,7 +1093,7 @@ pub(crate) fn discover_themes(tui: &Tui, prepare: impl FnOnce(&std::path::Path) 
         return;
     };
     let config = files.config.path().parent().unwrap_or(files.config.path()).to_path_buf();
-    let directories = opencode_tui_ui::theme::config_directories(&config, std::path::Path::new(&tui.directory));
+    let directories = opencode_tui_ui::theme::config_directories(&config, std::path::Path::new(&*tui.directory));
     let scan = tui.theme_scans.get() + 1;
     tui.theme_scans.set(scan);
     let (send, scanned) = tokio::sync::oneshot::channel();
@@ -1088,12 +1117,16 @@ pub(crate) fn discover_themes(tui: &Tui, prepare: impl FnOnce(&std::path::Path) 
     );
 }
 
-/// The store's owner: its mail drains on this thread, and its changes sync the views in the same turn.
+/// The stores' owner: their mail drains on this thread, and the active store's changes sync the views in the same turn.
 fn install_store(tui: &Rc<Tui>, connect: bool) {
-    tui.app.on_message(bind!(tui, |tui, _, _: &StoreMail| tui.data.drain()));
-    tui.data.on_change(bind!(tui, |tui| tui.store_changed()));
-    tui.app.on_message(bind!(tui, |tui, _, StatusChanged(state)| crate::features::overlays::connection_changed(
-        &tui, state
+    tui.app.on_message(bind!(tui, |tui, _, StoreMail(server)| {
+        if let Some(data) = tui.servers.store(*server) {
+            data.drain();
+        }
+    }));
+    watch_store(tui, 0, &tui.data);
+    tui.app.on_message(bind!(tui, |tui, _, StatusChanged(server, state)| crate::servers::status_changed(
+        &tui, *server, state
     )));
     // Start offline so refresh waits for the first connection.
     if connect {
@@ -1101,12 +1134,30 @@ fn install_store(tui: &Rc<Tui>, connect: bool) {
     }
 }
 
+/// A store of `server` whose mail drains on the UI thread.
+pub(crate) fn store(app: &App, server: usize, client: Client, options: Options) -> Data {
+    let proxy = app.proxy();
+    Data::new(client, options, app.runtime().clone(), move || match proxy.send(StoreMail(server)) {
+        Ok(()) => Ok(()),
+        Err(ProxyError::Full) => Err(Unwoken::Busy),
+        Err(ProxyError::Closed) => Err(Unwoken::Gone),
+    })
+}
+
+/// Syncs the views with `server`'s store while it is the active one.
+pub(crate) fn watch_store(tui: &Tui, server: usize, data: &Data) {
+    data.on_change(bind!(tui, |tui| match tui.servers.active() == server {
+        true => tui.store_changed(),
+        false => crate::servers::parked_changed(&tui, server),
+    }));
+}
+
 /// One task forwards the connection's status changes to the UI.
-fn pump(app: &App, mut status: tokio::sync::watch::Receiver<events::State>) {
+fn pump(app: &App, server: usize, mut status: tokio::sync::watch::Receiver<events::State>) {
     let proxy = app.proxy();
     app.runtime().spawn(async move {
         let mut current = status.borrow_and_update().clone();
-        while post(&proxy, StatusChanged(current)).await {
+        while post(&proxy, StatusChanged(server, current)).await {
             if status.changed().await.is_err() {
                 return;
             }
@@ -1131,11 +1182,11 @@ async fn post<M: Clone + Send + 'static>(proxy: &AppProxy, message: M) -> bool {
     }
 }
 
-fn connect(tui: &Rc<Tui>) -> tokio::sync::watch::Receiver<events::State> {
-    let (connection, _task) = opencode_store::connection::connect(&tui.data, events::Options::default());
-    let state = connection.watch();
-    *tui.connection.borrow_mut() = Some(connection);
-    state
+/// Opens `server`'s event stream into its store.
+pub(crate) fn connect(tui: &Tui, server: usize, data: &Data) {
+    let (connection, _task) = opencode_store::connection::connect(data, events::Options::default());
+    pump(&tui.app, server, connection.watch());
+    tui.servers.set_connection(server, connection);
 }
 
 fn textarea_focused(app: &App, textarea: &Rc<RefCell<Option<Textarea>>>) -> Condition {
@@ -1255,12 +1306,12 @@ mod tests {
         let app = TestApp::new(10, 4);
         let seen = Rc::new(RefCell::new(Vec::<String>::new()));
         let record = seen.clone();
-        app.on_message(move |_, StatusChanged(state)| record.borrow_mut().push(format!("{:?}", state.status)));
+        app.on_message(move |_, StatusChanged(_, state)| record.borrow_mut().push(format!("{:?}", state.status)));
         let (status, statuses) = tokio::sync::watch::channel(state(Status::Connecting));
 
         let proxy = app.proxy();
         while proxy.post(|_| {}) != Err(ProxyError::Full) {}
-        pump(&app, statuses);
+        pump(&app, 0, statuses);
         // A pump that stopped has dropped the receiver.
         let _ = status.send(state(Status::Connected));
         std::thread::sleep(Duration::from_millis(100));

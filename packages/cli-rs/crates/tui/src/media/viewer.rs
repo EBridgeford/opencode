@@ -629,7 +629,7 @@ impl Viewer {
         let current = self.current();
         let item = &*current;
         let Some(path) = media_path(item) else { return };
-        let local = item.path.is_some() || tui.startup.args.local;
+        let local = item.path.is_some() || tui.servers.local();
         let folder = local.then(|| std::path::Path::new(&path).parent().map(|dir| dir.to_string_lossy().into_owned()));
         crate::dialogs::working_directory::path_menu(tui, &media_name(item), &path, folder.flatten().as_deref(), false);
     }
@@ -669,7 +669,7 @@ impl Viewer {
         }
         let sources = files::Sources {
             files: tui.media.files.clone(),
-            local_server: tui.startup.args.local,
+            local_server: tui.servers.local(),
             client: tui.data.client().clone(),
         };
         let weak = self.this.clone();

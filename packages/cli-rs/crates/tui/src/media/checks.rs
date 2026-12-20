@@ -92,7 +92,7 @@ fn start(tui: &Tui, file: String, location: LocationRef) {
         check.again = false;
         check.stopped = false;
     }
-    let (client, local) = (tui.data.client().clone(), tui.startup.args.local);
+    let (client, local) = (tui.data.client().clone(), tui.servers.local());
     let (path, place) = (file.clone(), location.clone());
     let weak = tui.weak();
     tui.app.spawn(server_file_exists(client, path, place, local), move |_, result| {

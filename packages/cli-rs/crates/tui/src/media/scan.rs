@@ -140,7 +140,7 @@ impl Scan {
         let rows = history::pending_rows(state, &self.session).into_iter().rev().filter(|row| unseen(row.id()));
         let pending: Vec<(String, Vec<MediaItem>)> = rows
             .filter(|_| self.boundary.is_none())
-            .map(|row| (row.id().to_owned(), model::message_media(&row, location.as_ref(), tui.startup.args.local)))
+            .map(|row| (row.id().to_owned(), model::message_media(&row, location.as_ref(), tui.servers.local())))
             .collect();
         arrange(&self.groups, self.head.as_deref(), self.boundary.as_deref(), &pending, &live)
     }
@@ -302,7 +302,7 @@ fn step(tui: &Rc<Tui>, session: &SessionID) {
     }
     let place = Place {
         location: tui.data.read(|state| location(state, session)),
-        local: tui.startup.args.local,
+        local: tui.servers.local(),
         home: super::mentioned(tui, &|_, _| false).home.map(str::to_owned),
         known: checks::found_files(tui),
     };
@@ -422,7 +422,7 @@ fn check_loaded(tui: &Rc<Tui>, session: &SessionID) -> Option<TaskHandle> {
     if named.is_empty() {
         return None;
     }
-    let (client, local, session) = (tui.data.client().clone(), tui.startup.args.local, session.clone());
+    let (client, local, session) = (tui.data.client().clone(), tui.servers.local(), session.clone());
     let task = tui.app.spawn(
         async move { check(&client, named, &location, local).await },
         bind!(tui, |tui, _, answers| {
@@ -532,7 +532,7 @@ fn loaded<'a>(
     state: &'a State,
     session: &SessionID,
 ) -> impl Iterator<Item = (String, Vec<MediaItem>)> + 'a {
-    let (location, hidden, local) = (location(state, session), hidden(state, session), tui.startup.args.local);
+    let (location, hidden, local) = (location(state, session), hidden(state, session), tui.servers.local());
     let messages = state.messages(session).iter().rev().filter(move |message| !hidden.contains(message.id()));
     messages.map(move |message| {
         let mut items = model::message_media(message, location.as_ref(), local);

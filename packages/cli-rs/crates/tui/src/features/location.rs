@@ -39,6 +39,18 @@ pub(crate) fn pending(tui: &Tui) -> bool {
     tui.location.home.borrow().is_some()
 }
 
+/// Forgets the location of the server active before a switch, and its retries; the route mounted next sets one.
+pub(crate) fn reset(tui: &Tui) {
+    let state = &tui.location;
+    state.reference.borrow_mut().take();
+    state.error.borrow_mut().take();
+    state.home.borrow_mut().take();
+    state.target.borrow_mut().take();
+    state.followed.borrow_mut().take();
+    state.uploaded.borrow_mut().take();
+    state.generation.set(state.generation.get() + 1);
+}
+
 pub fn error(tui: &Tui) -> Option<Location> {
     tui.location.error.borrow().clone()
 }
@@ -172,7 +184,7 @@ fn not_found(error: &Error) -> bool {
 
 /// `session.environment` with the terminal's variables, once per session and connection.
 fn upload_environment(tui: &Tui, id: &SessionID) {
-    let Some(variables) = tui.startup.args.environment.clone() else { return };
+    let Some(variables) = tui.startup.args.environment.clone().filter(|_| tui.servers.local()) else { return };
     if tui.location.uploaded.borrow().as_ref() == Some(id) {
         return;
     }

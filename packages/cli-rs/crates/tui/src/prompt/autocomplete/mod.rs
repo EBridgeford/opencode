@@ -74,7 +74,7 @@ impl Shared {
         }));
         let (frecency, recents, storage) = (self.frecency.clone(), self.recents.clone(), tui.storage());
         let (writes, proxy) = (self.recents_writes.clone(), tui.app.proxy());
-        let cwd = PathBuf::from(&tui.directory);
+        let cwd = PathBuf::from(&*tui.directory);
         self.writer().run(move || {
             load_frecency(&frecency, &state, &cwd);
             let stored = storage.and_then(|storage| storage.load(RECENTS_KEY, &recents_initial()).ok());
@@ -108,7 +108,7 @@ impl Shared {
     fn visit(&self, tui: &Tui, path: String) {
         let Some(state) = tui.state_dir() else { return };
         let frecency = self.frecency.clone();
-        let cwd = PathBuf::from(&tui.directory);
+        let cwd = PathBuf::from(&*tui.directory);
         self.writer().run(move || {
             load_frecency(&frecency, &state, &cwd);
             match jsonl::save_frecency(&state, &cwd, &path, opencode_util::time::now_ms()) {

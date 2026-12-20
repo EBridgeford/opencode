@@ -54,7 +54,7 @@ pub fn run(tui: &Tui, program: abi::Foreground, alive: Box<dyn Fn() -> bool>, re
         .cwd
         .clone()
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(&tui.directory)).filter(|dir| dir.is_dir()));
+        .or_else(|| Some(PathBuf::from(&*tui.directory)).filter(|dir| dir.is_dir()));
     let weak = tui.weak();
     let pending = Rc::new(RefCell::new(Some(answer)));
     let task = {

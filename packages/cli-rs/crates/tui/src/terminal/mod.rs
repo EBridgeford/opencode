@@ -146,6 +146,11 @@ impl Terminals {
 
 /// Reads the selection and registers the commands. `app::mount_with` calls it once.
 pub fn install(tui: &Rc<Tui>) {
+    load_selection(tui);
+    apply_layer(tui);
+}
+
+fn load_selection(tui: &Tui) {
     if let Some(storage) = tui.storage() {
         let value = storage
             .load(&storage.per_server(SELECTION), &json!({ "sessions": {} }))
@@ -154,7 +159,14 @@ pub fn install(tui: &Rc<Tui>) {
             *tui.terminals.selection.borrow_mut() = value;
         }
     }
-    apply_layer(tui);
+}
+
+/// Reads the terminals and the terminal selection of the server that just became active.
+pub(crate) fn server_switched(tui: &Tui) {
+    tui.terminals.lists.borrow_mut().clear();
+    tui.terminals.available.set(false);
+    load_selection(tui);
+    check(tui);
 }
 
 /// The capture handler that sends keys to a focused terminal before the keymap sees them, unless they are the leader
@@ -194,9 +206,13 @@ pub fn session_mounted(tui: &Tui, session: &SessionID) {
 
 fn check(tui: &Tui) {
     let client = tui.data.client().clone();
+    let server = tui.servers.active();
     tui.app.spawn(
         async move { client.server_info().await },
         bind!(tui, |tui, _, result| {
+            if tui.servers.active() != server {
+                return;
+            }
             let available = match &result {
                 Ok(info) => {
                     info.capabilities.as_ref().and_then(|capabilities| capabilities.persistent_pty) != Some(false)
@@ -231,9 +247,13 @@ pub(crate) fn refresh(tui: &Tui, session: &SessionID, toast: bool, then: impl Fn
     let client = tui.data.client().clone();
     let input = ExperimentalPersistentPtyListInput { session_id: session.clone() };
     let session = session.0.clone();
+    let server = tui.servers.active();
     tui.app.spawn(
         async move { client.experimental_persistent_pty_list(&input).await },
         bind!(tui, |tui, _, result| {
+            if tui.servers.active() != server {
+                return;
+            }
             let list = match result {
                 Ok(list) => list,
                 Err(error) => {
@@ -306,9 +326,13 @@ pub(crate) fn create(tui: &Tui, session: &SessionID, focus: bool, then: impl FnO
         size: None,
     };
     let session = session.clone();
+    let server = tui.servers.active();
     tui.app.spawn(
         async move { client.experimental_persistent_pty_create(&input).await },
         bind!(tui, |tui, _, result| {
+            if tui.servers.active() != server {
+                return;
+            }
             match result {
                 Ok(terminal) => {
                     let id = session.0.clone();

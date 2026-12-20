@@ -123,7 +123,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     // Snapshot before starting the request so new typing survives and history records the sent content.
     let entry = prompt.snapshot();
     // Files history or the stash kept as local paths go as the bytes read again, never as this machine's paths.
-    let local = tui.startup.args.local;
+    let local = tui.servers.local();
     let server = super::media::prompt_server(tui.data.client().base_url());
     let (sent, unreadable) = super::media::sendable(&entry, local, tui.rich_media().then_some(server.as_str()));
     if !unreadable.is_empty() {
@@ -188,7 +188,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
     };
     let created = creation.is_some();
     // New-session sends wait for creation and the environment upload.
-    let environment = created.then(|| tui.startup.args.environment.clone()).flatten();
+    let environment = created.then(|| tui.startup.args.environment.clone()).flatten().filter(|_| tui.servers.local());
     let commit = Commit {
         interrupted: tui.prompt.interrupted(&target),
         client: tui.data.client().clone(),

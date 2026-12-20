@@ -12,6 +12,7 @@ pub mod plugins;
 mod prelude;
 pub mod prompt;
 pub mod routes;
+pub mod servers;
 pub mod subagents;
 pub mod tabs;
 pub mod terminal;

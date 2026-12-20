@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
-use opencode_api::client::Client;
+use opencode_api::client::{Auth, Client};
 use opencode_api::generated::{FileListInput, LocationGetInput, LocationQueryInput, SessionID};
 use opencode_api::transport::Reqwest;
 use opencode_local::channel::{self, Channels};
 use opencode_local::cli_config::{CliConfig, Resolved};
 use opencode_local::paths::{self, Paths};
 use opencode_local::registration;
+use opencode_local::servers;
+use opencode_local::storage::Storage;
 use opencode_service::connect::{self, Env, Options, Source};
 use opencode_tui::plugins::host::External;
+use opencode_tui::servers::Server;
 use opencode_tui::{Args, Deps, Launch, Route, app::Roots};
 use opencode_util::{err, error};
 
@@ -60,7 +63,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         },
     ))?;
     // A managed service's client follows the service when it restarts on a new port or password.
-    let client = opencode_service::follow::client(transport, &connection, &paths, &env)?;
+    let client = opencode_service::follow::client(transport.clone(), &connection, &paths, &env)?;
     // A `--session` ID the server does not know becomes the ID of the session the first prompt creates.
     let session = match &args.session {
         Some(id) => {
@@ -89,6 +92,30 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
     // Managed and standalone servers run here; an explicit `--server` may be on another machine.
     let local = context.server.server.is_none();
     let channels = Channels::from_env();
+    let flags = std::env::var("OPENCODE_FLAGS").ok();
+    // The `servers` flag: the saved servers the TUI stays connected to besides the launch server. Remembering a
+    // `--server` happens once its connection resolved, which it did to get here.
+    let storage = opencode_local::flag::enabled(
+        "servers",
+        config.info.experimental.as_ref(),
+        &channels.storage,
+        flags.as_deref(),
+    )
+    .then(|| {
+        Storage::new(&paths.state, &channels.storage)
+            .inspect_err(|error| log::warn!("TUI storage is unavailable for saved servers: {error}"))
+            .ok()
+    })
+    .flatten();
+    if let Some(storage) = &storage
+        && let Some(url) = &context.server.server
+        && let Err(error) = servers::remember(storage, url, env.password.as_deref())
+    {
+        log::warn!("failed to remember server: {error}");
+    }
+    let saved = storage.as_ref().map_or_else(Vec::new, |storage| {
+        saved_servers(storage, &paths.state, &channels.storage, context.server.server.as_deref(), &transport)
+    });
     let tui_args = Args {
         version: crate::help::VERSION.to_owned(),
         prompt: args.prompt.clone(),
@@ -102,7 +129,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         auto: args.permissions.auto(),
         environment: local.then(opencode_store::environment::session_environment),
         no_plugins: args.no_plugins,
-        flags: std::env::var("OPENCODE_FLAGS").ok(),
+        flags,
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
         storage_key: context
             .server
@@ -117,6 +144,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
     opencode_tui::run(Launch {
         deps: Deps {
             client,
+            servers: saved,
             directory: location,
             config,
             roots: Some(Roots { paths, storage_channel: channels.storage }),
@@ -154,6 +182,47 @@ fn storage_key(state: &std::path::Path, channel: &str, server: &str) -> Option<S
     Some(opencode_util::hash::sha256_hex(address.as_bytes()))
 }
 
+/// The saved servers the TUI stays connected to besides the one it starts on. With `--server`, that launch server
+/// is skipped; without it, the registered local service (which has no storage key) is.
+fn saved_servers(
+    storage: &Storage,
+    state: &std::path::Path,
+    channel: &str,
+    launch: Option<&str>,
+    transport: &Arc<Reqwest>,
+) -> Vec<Server> {
+    let launch = launch.and_then(servers::normalize);
+    servers::list(storage)
+        .into_iter()
+        .filter_map(|saved| {
+            let key = storage_key(state, channel, &saved.url);
+            let skipped = match &launch {
+                Some(url) => saved.url == *url,
+                None => key.is_none(),
+            };
+            if skipped {
+                return None;
+            }
+            let client = Client::with_transport(&saved.url, transport.clone()).map(|client| match &saved.password {
+                Some(password) => client.auth(Auth::password(password)),
+                None => client,
+            });
+            match client {
+                Ok(client) => Some(Server {
+                    label: servers::address(&saved.url).to_owned(),
+                    client,
+                    storage_key: key,
+                    local: false,
+                }),
+                Err(error) => {
+                    log::warn!("skipping saved server: {}", error.error_message());
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 /// A remote server may not see the client's working directory; fall back to the server's directory.
 async fn server_directory(client: &Client, directory: &str) -> error::Result<String> {
     let location = Some(LocationQueryInput { directory: Some(directory.to_owned()) });
@@ -171,6 +240,9 @@ mod tests {
 
     use opencode_api::client::Client;
     use opencode_api::memory::{Memory, Route};
+    use opencode_api::transport::Reqwest;
+    use opencode_local::servers;
+    use opencode_local::storage::Storage;
     use serde_json::json;
 
     fn directory(routes: Vec<Route>) -> String {
@@ -193,6 +265,20 @@ mod tests {
         assert_eq!(key("https://example.com/first"), first);
         assert_ne!(key("https://example.com/second"), first);
         assert!(key("http://127.0.0.1:5000").is_some());
+    }
+
+    // The saved servers are the ones the launch does not connect to already, each keyed as its storage key says.
+    #[test]
+    fn saved_servers_skip_the_launch_server_and_keep_its_key() {
+        let state = opencode_util::temp::tempdir().unwrap();
+        let storage = Storage::new(state.path(), "dev").unwrap();
+        servers::remember(&storage, "http://127.0.0.1:5001", Some("pw")).unwrap();
+        servers::remember(&storage, "h2:5002", None).unwrap();
+        let transport = Arc::new(Reqwest::default());
+        let found = super::saved_servers(&storage, state.path(), "dev", Some("http://127.0.0.1:5001/"), &transport);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "h2:5002");
+        assert_eq!(found[0].storage_key, Some(opencode_util::hash::sha256_hex(b"http://h2:5002")));
     }
 
     #[test]

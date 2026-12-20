@@ -152,7 +152,7 @@ impl Previews {
             return;
         }
         *self.rendered.borrow_mut() = Some(next);
-        let items = if enabled { draft_media(&prompt.prompt.borrow(), tui.startup.args.local) } else { Vec::new() };
+        let items = if enabled { draft_media(&prompt.prompt.borrow(), tui.servers.local()) } else { Vec::new() };
         if *shown == items && *shown_width == width && *shown_height == height {
             return;
         }
@@ -228,7 +228,7 @@ fn media(file: &Value, local: bool) -> Option<(crate::media::model::MediaKind, S
 /// media.
 pub fn view(tui: &Tui, prompt: &Inner) {
     if tui.rich_media() {
-        let items = draft_media(&prompt.prompt.borrow(), tui.startup.args.local);
+        let items = draft_media(&prompt.prompt.borrow(), tui.servers.local());
         if let Some(tui) = tui.weak().upgrade().filter(|_| !items.is_empty()) {
             tui.dialogs.clear();
             crate::media::viewer::open(&tui, items, 0, Default::default());
@@ -244,7 +244,7 @@ pub fn view(tui: &Tui, prompt: &Inner) {
 /// Whether `prompt.images.view` has something to show: the draft's media under rich media, else its images.
 pub fn has_media(tui: &Tui, prompt: &Inner) -> bool {
     if tui.rich_media() {
-        let local = tui.startup.args.local;
+        let local = tui.servers.local();
         return prompt.prompt.borrow()["files"]
             .as_array()
             .is_some_and(|files| files.iter().any(|file| media(file, local).is_some()));

@@ -28,6 +28,7 @@ pub const FLAGS: &[&str] = &[
     "mcp_apps",
     "no_project",
     "sidebar_multi_select",
+    "servers",
 ];
 
 /// Flags only their own name turns on: `all`, `all_flags` and the build default leave them off.

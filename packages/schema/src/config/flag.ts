@@ -53,6 +53,8 @@ export const registry = {
   no_project: "Start desktop sessions without choosing a project, each in its own persistent working directory.",
   sidebar_multi_select:
     "In the desktop and web app sidebar, select several sessions or tabs with shift-click and cmd/ctrl-click and act on them together: archive, delete, pin, mute, mark read, regenerate titles and close tabs.",
+  servers:
+    "In opencode-native, remember each server launched with --server, stay connected to all remembered servers, and open their sessions from the open dialog.",
 } as const satisfies Record<string, string>
 export type Key = keyof typeof registry
 

@@ -7,12 +7,14 @@ use opencode_api::kinds::EventKinds;
 
 use crate::prelude::*;
 
-type Subscribers = Rc<RefCell<Vec<(u64, Rc<dyn Fn(&Tui, &V2Event)>)>>>;
+type Subscribers = Rc<RefCell<Vec<(u64, Rc<dyn Fn(&Tui, &V2Event)>, (EventKinds, opencode_store::Listening))>>>;
 type DeltaSubscribers = Rc<RefCell<Vec<(u64, Rc<opencode_store::DeltaListening>, Rc<dyn Fn(&[V2Event])>)>>>;
 
 /// Last reported MCP status per server and subscribers to signals and deltas.
 #[derive(Default)]
 pub struct Events {
+    /// The active server's store passes on the events the TUI handles while this lives.
+    handled: RefCell<Option<opencode_store::Listening>>,
     alerted: RefCell<HashMap<String, &'static str>>,
     subscribers: Subscribers,
     deltas: DeltaSubscribers,
@@ -66,7 +68,7 @@ handled! {
 }
 
 pub fn install(tui: &Tui) {
-    std::mem::forget(tui.data.listen(HANDLED));
+    *tui.events.handled.borrow_mut() = Some(tui.data.listen(HANDLED));
     tui.app.on_message(bind!(tui, |tui, _, Signal(event)| signal(&tui, event)));
 }
 
@@ -98,7 +100,7 @@ fn signal(tui: &Tui, event: &V2Event) {
         handle(tui, &event);
     }
     let subscribers: Vec<_> =
-        tui.events.subscribers.borrow().iter().map(|(_, subscriber)| subscriber.clone()).collect();
+        tui.events.subscribers.borrow().iter().map(|(_, subscriber, _)| subscriber.clone()).collect();
     for subscriber in subscribers {
         subscriber(tui, event);
     }
@@ -109,13 +111,13 @@ fn signal(tui: &Tui, event: &V2Event) {
 pub fn subscribe(tui: &Tui, types: impl Into<EventKinds>, subscriber: impl Fn(&Tui, &V2Event) + 'static) -> Disposer {
     let id = tui.events.next.get();
     tui.events.next.set(id + 1);
-    tui.events.subscribers.borrow_mut().push((id, Rc::new(subscriber)));
+    let types = types.into();
+    let listening = tui.data.listen(types.clone());
+    tui.events.subscribers.borrow_mut().push((id, Rc::new(subscriber), (types, listening)));
     let subscribers = Rc::downgrade(&tui.events.subscribers);
-    let listening = tui.data.listen(types);
     Disposer::new(move || {
-        drop(listening);
         if let Some(subscribers) = subscribers.upgrade() {
-            subscribers.borrow_mut().retain(|(other, _)| *other != id);
+            subscribers.borrow_mut().retain(|(other, ..)| *other != id);
         }
     })
 }
@@ -132,6 +134,18 @@ pub fn subscribe_deltas(tui: &Tui, subscriber: impl Fn(&[V2Event]) + 'static) ->
             subscribers.borrow_mut().retain(|(other, ..)| *other != id);
         }
     })
+}
+
+/// Moves the listening of the TUI and the subscribers to the store of the server that just became active.
+pub(crate) fn server_switched(tui: &Tui) {
+    *tui.events.handled.borrow_mut() = Some(tui.data.listen(HANDLED));
+    for (_, _, (types, listening)) in tui.events.subscribers.borrow_mut().iter_mut() {
+        *listening = tui.data.listen(types.clone());
+    }
+    for (_, listening, _) in tui.events.deltas.borrow_mut().iter_mut() {
+        *listening = Rc::new(tui.data.listen_deltas());
+    }
+    tui.events.alerted.borrow_mut().clear();
 }
 
 /// Hands the deltas the store applied to the delta subscribers before the next frame, once for all the syncs until

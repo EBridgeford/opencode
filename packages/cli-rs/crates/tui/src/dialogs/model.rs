@@ -749,9 +749,8 @@ pub fn connect(local: &Rc<Local>) {
 }
 
 pub fn install(tui: &Rc<Tui>) {
-    let local = tui.local.clone();
     let command = |id: &str, run: fn(&Rc<Local>)| {
-        TuiCommand::new(id, bind!(local, |local, _, _| run(&local))).bind(Bind::Off).group("Agent")
+        TuiCommand::new(id, bind!(tui, |tui, _, _| run(&tui.local))).bind(Bind::Off).group("Agent")
     };
     let slash = |name: &str, aliases: &[&str]| Slash::new(name).aliases(aliases.iter().copied());
     let commands = vec![
@@ -779,7 +778,7 @@ pub fn install(tui: &Rc<Tui>) {
             crate::dialogs::variant::show(local);
         })
         .title("Switch model variant")
-        .palette_when(opentui::keymap::Condition::when(bind!(local, |local| !local.variants().is_empty())))
+        .palette_when(opentui::keymap::Condition::when(bind!(tui, |tui| !tui.local.variants().is_empty())))
         .slash(slash("variants", &["thinking", "effort"])),
         command("agent.cycle.reverse", |local| local.move_agent(-1)).title("Agent cycle reverse"),
     ];
@@ -787,10 +786,15 @@ pub fn install(tui: &Rc<Tui>) {
     let layers = [KeymapLayer::global(commands), KeymapLayer::default().bindings(names)];
     for layer in layers {
         match tui.keymap.layer(layer) {
-            Ok(disposer) => local.layers.borrow_mut().push(disposer),
+            Ok(disposer) => tui.local.layers.borrow_mut().push(disposer),
             Err(error) => log::error!("model keymap layer: {error}"),
         }
     }
+    attach(&tui.local);
+}
+
+/// Starts a server's selections: its usage alerts and its saved preferences.
+pub(crate) fn attach(local: &Rc<Local>) {
     let listener = local.subscribe(bind!(local, |local| {
         local.load_served_usage();
         usage_alerts(&local);

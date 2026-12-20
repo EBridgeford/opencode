@@ -284,7 +284,7 @@ pub(crate) fn sync_transport(tui: &Tui) {
 pub(crate) fn sources(tui: &Tui) -> files::Sources {
     files::Sources {
         files: tui.media.files.clone(),
-        local_server: tui.startup.args.local,
+        local_server: tui.servers.local(),
         client: tui.data.client().clone(),
     }
 }
@@ -461,7 +461,7 @@ pub fn has_media(tui: &Tui, session: &SessionID) -> bool {
 /// The mentions of this TUI: `~/` paths name this machine's home while the server runs here.
 pub fn mentioned<'a>(tui: &Tui, exists: &'a dyn Fn(&str, &LocationRef) -> bool) -> model::Mentioned<'a> {
     static HOME: std::sync::LazyLock<String> = std::sync::LazyLock::new(opencode_local::paths::home);
-    let home = (tui.startup.args.local && !HOME.is_empty()).then_some(HOME.as_str());
+    let home = (tui.servers.local() && !HOME.is_empty()).then_some(HOME.as_str());
     model::Mentioned { home, exists }
 }
 

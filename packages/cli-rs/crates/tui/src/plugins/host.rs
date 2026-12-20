@@ -1435,14 +1435,18 @@ pub fn sync(tui: &Tui) {
     }
 }
 
-fn sync_server_plugins(tui: &Tui) {
+pub(crate) fn sync_server_plugins(tui: &Tui) {
     let location = tui.data.read(|state| state.default_location().clone());
     let input = PluginListInput { location: Some(LocationQueryInput { directory: Some(location.directory.clone()) }) };
     tui.reads.server.borrow_mut().0 = Some(location);
     let client = tui.data.client().clone();
+    let server = tui.servers.active();
     tui.app.spawn(
         async move { client.plugin_list(&input).await },
         bind!(tui, |tui, _, result| {
+            if tui.servers.active() != server {
+                return;
+            }
             let Ok(output) = result else {
                 tui.plugins.heard_server.set(true);
                 return tell_skipped(&tui);
@@ -1479,7 +1483,7 @@ fn sync_server_plugins(tui: &Tui) {
 /// Reconcile TUI entries supplied by the active server plugins.
 fn set_server_parts(tui: &Rc<Tui>, plugins: &[PluginInfo]) {
     let Some(loader) = tui.plugins.loader.borrow().clone() else { return };
-    let here = same_machine(tui.startup.args.local, tui.data.client().base_url());
+    let here = same_machine(tui.servers.local(), tui.data.client().base_url());
     let typed: Vec<ServerPart> = plugins
         .iter()
         .filter(|plugin| matches!(plugin.state, PluginState::Active(_)) && plugin.features.tui == Some(true))

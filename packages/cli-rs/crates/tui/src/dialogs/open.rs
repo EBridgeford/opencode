@@ -1,7 +1,7 @@
 //! Open a recent session or worktree.
 
 use opencode_api::generated::{
-    ProjectID, SessionGetInput, SessionInfo, SessionListInput, SessionListInputOrder, WorktreeCreateInput,
+    Project, ProjectID, SessionGetInput, SessionInfo, SessionListInput, SessionListInputOrder, WorktreeCreateInput,
     WorktreeListInput, WorktreeRefreshInput,
 };
 use opencode_tui_ui::dialog::DIALOG_LIST_INSET;
@@ -18,13 +18,14 @@ use super::session_list::{
 use crate::features::events::Handled;
 use crate::prelude::*;
 use crate::routes::session::form::quiet;
+use crate::servers::Status;
 
 pub const KEY: &str = "open";
 const RECENT_LIMIT: usize = 8;
 
 thread_local! {
-    /// Show the last recent-session result immediately on reopen.
-    static RECENT: RefCell<Vec<SessionInfo>> = const { RefCell::new(Vec::new()) };
+    /// The last recent-session result of each server, shown immediately on reopen.
+    static RECENT: RefCell<HashMap<usize, Vec<SessionInfo>>> = RefCell::new(HashMap::new());
     static OPEN: RefCell<Weak<Open>> = const { RefCell::new(Weak::new()) };
 }
 
@@ -36,10 +37,33 @@ pub(crate) fn event(event: &Handled) {
     }
 }
 
+/// Shows a change in another server's status or sessions while the dialog is open, and reads the servers that
+/// have connected since the last read.
+pub(crate) fn servers_changed() {
+    let Some(open) = OPEN.with(|open| open.borrow().upgrade()) else { return };
+    let Some(tui) = open.tui() else { return };
+    let unread: Vec<usize> = (0..tui.servers.len())
+        .filter(|server| *server != tui.servers.active())
+        .filter(|server| !open.state.borrow().others_read.contains_key(server))
+        .collect();
+    for server in unread {
+        open.load_server(&tui, server);
+    }
+    open.refresh();
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Session(SessionID),
-    Project { directory: String, project_id: Option<ProjectID> },
+    /// A session of another connected server, or that server itself while none of its sessions is listed.
+    Server {
+        server: usize,
+        session: Option<SessionID>,
+    },
+    Project {
+        directory: String,
+        project_id: Option<ProjectID>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +90,8 @@ pub fn show(tui: &Tui) {
             view: OpenView::Projects,
             filter: String::new(),
             moved: false,
-            sessions: RECENT.with(|recent| recent.borrow().clone()),
+            sessions: RECENT.with(|recent| recent.borrow().get(&tui.servers.active()).cloned().unwrap_or_default()),
+            others_read: HashMap::new(),
             recent: None,
             projects: None,
             matched: None,
@@ -98,6 +123,8 @@ struct State {
     moved: bool,
     /// `props.sessions`: the recent read.
     sessions: Vec<SessionInfo>,
+    /// Each other server's recent read: absent until requested, `None` while loading, then whether it succeeded.
+    others_read: HashMap<usize, Option<bool>>,
     /// The recent read: `None` while loading, then whether it succeeded.
     recent: Option<bool>,
     /// The store's project read: `None` while loading, then whether it succeeded.
@@ -257,17 +284,9 @@ impl Open {
             tui.data.location_sync_info(Some(&crate::features::location::active(&tui))),
         );
         let projects = tui.data.project_sync();
+        let active_server = tui.servers.active();
         tui.app.spawn(
-            async move {
-                let recent = SessionListInput {
-                    limit: Some(50),
-                    order: Some(SessionListInputOrder::Desc),
-                    parent_id: Some(None),
-                    archived: Some(false),
-                    ..SessionListInput::default()
-                };
-                futures_util::future::join(client.session_list(&recent), projects).await
-            },
+            async move { futures_util::future::join(client.session_list(&recent_input()), projects).await },
             bind!(self, |open, _, (recent, projects)| {
                 let Some(tui) = open.tui() else { return };
                 {
@@ -278,12 +297,53 @@ impl Open {
                         let sessions: Vec<SessionInfo> = tui.data.read(|store| {
                             response.data.into_iter().filter(|session| !store.is_missing(&session.id)).collect()
                         });
-                        RECENT.with(|recent| *recent.borrow_mut() = sessions.clone());
+                        RECENT.with(|recent| recent.borrow_mut().insert(active_server, sessions.clone()));
                         state.sessions = sessions;
                     }
                     state.projects = Some(projects.is_ok());
                 }
                 open.sync_attention();
+                open.refresh();
+            }),
+        );
+        for server in (0..tui.servers.len()).filter(|server| *server != active_server) {
+            self.load_server(&tui, server);
+        }
+    }
+
+    /// Reads the recent sessions of another server once its store exists. A server still connecting is read by
+    /// `servers_changed` when it connects.
+    fn load_server(self: &Rc<Self>, tui: &Tui, server: usize) {
+        let Some(store) = tui.servers.store(server) else { return };
+        quiet(tui, store.project_sync());
+        self.state.borrow_mut().others_read.insert(server, None);
+        let data = store.clone();
+        let client = tui.servers.client(server).clone();
+        tui.app.spawn(
+            async move { client.session_list(&recent_input()).await },
+            bind!(self, |open, _, result| {
+                let sessions = result.map(|response| {
+                    // Do not resurrect sessions deleted during the read.
+                    data.read(|store| {
+                        response
+                            .data
+                            .into_iter()
+                            .filter(|session| !store.is_missing(&session.id))
+                            .collect::<Vec<SessionInfo>>()
+                    })
+                });
+                {
+                    let mut state = open.state.borrow_mut();
+                    match sessions {
+                        Ok(sessions) => {
+                            RECENT.with(|recent| recent.borrow_mut().insert(server, sessions));
+                            state.others_read.insert(server, Some(true));
+                        }
+                        Err(_) => {
+                            state.others_read.insert(server, Some(false));
+                        }
+                    }
+                }
                 open.refresh();
             }),
         );
@@ -526,7 +586,12 @@ impl Open {
                     let mark = marks[&session.id];
                     let mut option = SelectOption::new(title(session), Target::Session(session.id.clone()))
                         .search_text(format!("{} {}", session.id.0, session.location.directory.0))
-                        .category("Sessions")
+                        .category(if tui.servers.len() > 1 {
+                            let project = project_label(store.project(&session.project_id), session);
+                            format!("{} · {project}", tui.servers.label(tui.servers.active()))
+                        } else {
+                            "Sessions".to_owned()
+                        })
                         .footer(format!(
                             "{}{}",
                             if label.is_empty() {
@@ -545,6 +610,13 @@ impl Open {
                 })
                 .collect()
         });
+
+        let active_server = tui.servers.active();
+        options.extend(
+            (0..tui.servers.len())
+                .filter(|server| *server != active_server)
+                .flat_map(|server| server_options(&tui, server, &state, &theme, now)),
+        );
 
         let active = crate::features::location::active(&tui);
         let current = active.directory.as_str();
@@ -752,6 +824,9 @@ impl Open {
             tui.dialogs.clear();
             match target {
                 Target::Session(id) => tui.show_session(id),
+                Target::Server { server, session } => {
+                    crate::servers::switch(&tui, server, session.map_or(Route::Home, |id| Route::Session { id }))
+                }
                 Target::Project { directory, .. } => {
                     crate::features::location::navigate_home(&tui, Some(opencode_store::Location::new(directory)))
                 }
@@ -767,8 +842,78 @@ impl Open {
     }
 }
 
+/// The recent sessions of another connected server, or one placeholder row while it lists none.
+fn server_options(tui: &Tui, server: usize, state: &State, theme: &Theme, now: f64) -> Vec<SelectOption<Target>> {
+    let label = tui.servers.label(server);
+    let cached = RECENT.with(|recent| recent.borrow().get(&server).cloned().unwrap_or_default());
+    let listed = tui.servers.store(server).map(|data| {
+        data.read(|store| {
+            let mut seen = HashSet::new();
+            let mut sessions: Vec<&SessionInfo> = store
+                .sessions()
+                .into_iter()
+                .chain(cached.iter())
+                .filter(|session| session.parent_id.is_none() && session.time.archived.is_none())
+                .filter(|session| seen.insert(session.id.clone()))
+                .collect();
+            let marks: HashMap<&SessionID, Option<char>> =
+                sessions.iter().map(|session| (&session.id, attention(store, &session.id))).collect();
+            sessions.sort_by(|a, b| {
+                let (x, y) = (marks[&a.id].is_some(), marks[&b.id].is_some());
+                y.cmp(&x).then(b.time.updated.total_cmp(&a.time.updated))
+            });
+            let recent: Vec<&SessionInfo> = if state.filter.trim().is_empty() {
+                sessions.into_iter().take(RECENT_LIMIT).collect()
+            } else {
+                sessions
+            };
+            recent
+                .into_iter()
+                .map(|session| {
+                    let mark = marks[&session.id];
+                    let project = project_label(store.project(&session.project_id), session);
+                    let mut option =
+                        SelectOption::new(title(session), Target::Server { server, session: Some(session.id.clone()) })
+                            .search_text(format!("{} {}", session.id.0, session.location.directory.0))
+                            .category(format!("{label} · {project}"))
+                            .footer(time_ago(now, session.time.updated));
+                    option.gutter = status_gutter(theme, mark, mark.is_none() && running(store, &session.id), None);
+                    option
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let listed = listed.unwrap_or_default();
+    if !listed.is_empty() {
+        return listed;
+    }
+    let failed = state.others_read.get(&server) == Some(&Some(false));
+    let message = match (tui.servers.status(server), failed) {
+        (Status::SignedOut, _) => "Signed out",
+        (Status::Offline, _) | (_, true) => "Offline",
+        (Status::Connecting, false) => "Connecting…",
+        (Status::Connected, false) => "No recent sessions",
+    };
+    vec![SelectOption::new(message, Target::Server { server, session: None }).category(label).footer(String::new())]
+}
+
+fn recent_input() -> SessionListInput {
+    SessionListInput {
+        limit: Some(50),
+        order: Some(SessionListInputOrder::Desc),
+        parent_id: Some(None),
+        archived: Some(false),
+        ..SessionListInput::default()
+    }
+}
+
 fn selected_mark(color: Color) -> Gutter {
     Rc::new(move |app: &App, _: Color| Text::new(app, "●").fg(color).as_any())
+}
+
+/// The project's name, or the basename of the session's directory when the project has none.
+fn project_label(project: Option<&Project>, session: &SessionInfo) -> String {
+    project_name(project).unwrap_or_else(|| basename(session.location.directory.as_str()).to_owned())
 }
 
 fn home() -> String {

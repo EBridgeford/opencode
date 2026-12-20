@@ -275,6 +275,17 @@ fn load(storage: &Storage) -> Persisted {
         .unwrap_or_default()
 }
 
+/// Shows the tabs of the server that just became active. The session IDs of the previous server are meaningless
+/// here, so the closed tabs, the history and the recent sessions forget them before the reload.
+pub(crate) fn server_switched(tui: &Tui) {
+    tui.tabs.closed.borrow_mut().clear();
+    tui.tabs.history.take();
+    tui.tabs.recent.borrow_mut().clear();
+    if let Some(storage) = tui.storage() {
+        reload(tui, &storage);
+    }
+}
+
 /// Reload from disk: another client's newer write can arrive before this client's own completion.
 fn reload(tui: &Tui, storage: &Storage) {
     let mut file = load(storage);
