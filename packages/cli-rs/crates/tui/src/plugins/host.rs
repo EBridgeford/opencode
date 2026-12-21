@@ -232,30 +232,7 @@ impl Host for Tui {
     }
 
     fn attention(&self, attention: &abi::Attention) {
-        let when = |when| match when {
-            abi::When::Always => When::Always,
-            abi::When::Focused => When::Focused,
-            abi::When::Blurred => When::Blurred,
-        };
-        let sound = attention.sound.as_ref().map(|sound| Sound {
-            name: match sound.name {
-                abi::SoundName::Default => AttentionSoundName::Default,
-                abi::SoundName::Question => AttentionSoundName::Question,
-                abi::SoundName::Permission => AttentionSoundName::Permission,
-                abi::SoundName::Error => AttentionSoundName::Error,
-                abi::SoundName::Done => AttentionSoundName::Done,
-                abi::SoundName::SubagentDone => AttentionSoundName::SubagentDone,
-            },
-            when: when(sound.when),
-            volume: sound.volume,
-        });
-        let request = Request {
-            title: attention.title.clone(),
-            message: attention.message.clone(),
-            notification: attention.notify.map(when),
-            sound,
-        };
-        notify::notify(self, &request);
+        show_attention(self, attention);
     }
 
     fn on_event(&self, kinds: EventKinds, run: Rc<dyn Fn(&V2Event)>) -> Option<Disposer> {
@@ -1416,6 +1393,34 @@ fn target(plugin: &opencode_local::cli_config::Plugin) -> &str {
 
 pub fn host(tui: &Rc<Tui>) -> Rc<dyn Host> {
     tui.clone()
+}
+
+/// Sends an attention as a notification and sound: a plugin's, or the host's. Parked servers use it too.
+pub(crate) fn show_attention(tui: &Tui, attention: &abi::Attention) {
+    let when = |when| match when {
+        abi::When::Always => When::Always,
+        abi::When::Focused => When::Focused,
+        abi::When::Blurred => When::Blurred,
+    };
+    let sound = attention.sound.as_ref().map(|sound| Sound {
+        name: match sound.name {
+            abi::SoundName::Default => AttentionSoundName::Default,
+            abi::SoundName::Question => AttentionSoundName::Question,
+            abi::SoundName::Permission => AttentionSoundName::Permission,
+            abi::SoundName::Error => AttentionSoundName::Error,
+            abi::SoundName::Done => AttentionSoundName::Done,
+            abi::SoundName::SubagentDone => AttentionSoundName::SubagentDone,
+        },
+        when: when(sound.when),
+        volume: sound.volume,
+    });
+    let request = Request {
+        title: attention.title.clone(),
+        message: attention.message.clone(),
+        notification: attention.notify.map(when),
+        sound,
+    };
+    notify::notify(tui, &request);
 }
 
 /// Activates the plugins once the TUI is built.

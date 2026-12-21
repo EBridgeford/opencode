@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use opencode_api::generated::V2Event;
-use opencode_plugin::abi::{self, Attention, Sound, SoundName, Toast, Variant, When};
+use opencode_plugin::abi::{self, Attention, Sound, SoundName, Toast, When};
+use opencode_store::{SessionStatus, State};
 
 pub const ID: &str = "opencode.notifications";
 
@@ -12,7 +13,7 @@ pub fn plugin() -> abi::Plugin {
     abi::Plugin { id: ID, setup }
 }
 
-const EVENTS: [&str; 9] = [
+pub(crate) const EVENTS: [&str; 9] = [
     "form.created",
     "form.replied",
     "form.cancelled",
@@ -31,7 +32,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
             match action {
                 Action::Notify(attention) => host.attention(attention),
                 Action::Toast { session, message } => {
-                    host.toast(Toast::new(Variant::Error, message).title("Session failed").session(session));
+                    host.toast(Toast::new(abi::Variant::Error, message).title("Session failed").session(session));
                 }
             }
         }
@@ -39,7 +40,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     Ok(())
 }
 
-trait Sessions {
+pub(crate) trait Sessions {
     fn title(&self, id: &str) -> Option<String>;
     fn parent(&self, id: &str) -> Option<String>;
     fn running_child(&self, id: &str) -> bool;
@@ -65,14 +66,32 @@ impl Sessions for Reads<'_> {
     }
 }
 
+impl Sessions for State {
+    fn title(&self, id: &str) -> Option<String> {
+        self.session(id)?.title.clone()
+    }
+
+    fn parent(&self, id: &str) -> Option<String> {
+        Some(self.session(id)?.parent_id.as_ref()?.as_str().to_owned())
+    }
+
+    fn running_child(&self, id: &str) -> bool {
+        // Direct children only, as `Reads` counts them.
+        self.family(id).iter().any(|member| {
+            let member = member.as_str();
+            member != id && self.parent(member).as_deref() == Some(id) && self.status(member) == SessionStatus::Running
+        })
+    }
+}
+
 #[derive(Debug, PartialEq)]
-enum Action {
+pub(crate) enum Action {
     Notify(Attention),
     Toast { session: String, message: String },
 }
 
 #[derive(Default)]
-struct Tracker {
+pub(crate) struct Tracker {
     errored: HashSet<String>,
     terminal: HashSet<String>,
     forms: HashSet<String>,
@@ -80,7 +99,7 @@ struct Tracker {
 }
 
 impl Tracker {
-    fn event(&mut self, event: &V2Event, sessions: &impl Sessions) -> Vec<Action> {
+    pub(crate) fn event(&mut self, event: &V2Event, sessions: &impl Sessions) -> Vec<Action> {
         let mut actions = Vec::new();
         match event {
             V2Event::FormCreated(event) => {

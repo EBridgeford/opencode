@@ -39,7 +39,9 @@ pub fn text(tui: &Tui) -> Option<String> {
         }
         _ => None,
     };
-    let session = session.as_ref().map(|(title, id)| (title.as_str(), id.0.as_str()));
+    // Another server's session has no id on the launch server, which the Continue command reopens.
+    let resumable = tui.servers.active() == 0;
+    let session = session.as_ref().map(|(title, id)| (title.as_str(), resumable.then_some(id.0.as_str())));
     let updated = tui.epilogue.updated_version.borrow().clone();
     render(session, updated.as_deref(), &cli_name())
 }
@@ -109,7 +111,7 @@ impl Console for Stdout {
     }
 }
 
-fn render(session: Option<(&str, &str)>, updated: Option<&str>, cli: &str) -> Option<String> {
+fn render(session: Option<(&str, Option<&str>)>, updated: Option<&str>, cli: &str) -> Option<String> {
     if session.is_none() && updated.is_none() {
         return None;
     }
@@ -122,7 +124,7 @@ fn render(session: Option<(&str, &str)>, updated: Option<&str>, cli: &str) -> Op
     }
     if let Some((title, id)) = session {
         lines.push(row("Session", &opencode_tui_ui::terminal_text(title)));
-        lines.push(row("Continue", &format!("{cli} -s {id}")));
+        lines.extend(id.map(|id| row("Continue", &format!("{cli} -s {id}"))));
         lines.push(String::new());
     }
     Some(lines.join("\n"))
@@ -157,7 +159,7 @@ mod tests {
 
     #[test]
     fn the_session_title_cannot_write_escape_sequences() {
-        let text = render(Some(("x\x1b]52;c;cHduZWQ=\x07y\u{9b}", "ses_b")), None, "opencode").unwrap();
+        let text = render(Some(("x\x1b]52;c;cHduZWQ=\x07y\u{9b}", Some("ses_b"))), None, "opencode").unwrap();
         assert!(text.contains("\x1b[1mxy\x1b[0m"), "{text:?}");
     }
 

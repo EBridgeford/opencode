@@ -270,6 +270,9 @@ pub struct Inner {
     pub(crate) tui: Weak<Tui>,
     pub(crate) app: App,
     pub(crate) session: Option<SessionID>,
+    /// The server the prompt was mounted on. Its draft is saved under that server when the prompt drops, even if the
+    /// drop follows a switch to another server.
+    pub(crate) server: usize,
     pub(crate) textarea: Textarea,
     root: View,
     frame: View,
@@ -427,7 +430,8 @@ impl Drop for Prompt {
         if !text.is_empty() {
             let mut prompt = inner.prompt.borrow().clone();
             prompt["text"] = Value::String(text);
-            tui.prompt.drafts.save(inner.session.as_ref(), Draft { prompt, cursor: inner.textarea.cursor_offset() });
+            let draft = Draft { prompt, cursor: inner.textarea.cursor_offset() };
+            tui.prompt.drafts.save(inner.server, inner.session.as_ref(), draft);
         }
         let mut slot = tui.textarea.borrow_mut();
         if slot.as_ref().is_some_and(|textarea| textarea.id() == inner.textarea.id()) {
@@ -520,6 +524,7 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         tui: tui.weak(),
         app: app.clone(),
         session: session.cloned(),
+        server: tui.servers.active(),
         textarea,
         root,
         frame,
@@ -583,7 +588,7 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
     let _ = inner.autocomplete.set(autocomplete::mount(tui, &inner, &inner.root));
     *tui.textarea.borrow_mut() = Some(inner.textarea.clone());
     *tui.prompt.current.borrow_mut() = Rc::downgrade(&inner);
-    if let Some(draft) = tui.prompt.drafts.take(session) {
+    if let Some(draft) = tui.prompt.drafts.take(tui.servers.active(), session) {
         let cursor = draft.cursor;
         inner.restore(draft.prompt);
         inner.textarea.set_cursor_offset(cursor.min(inner.text_end()));
@@ -887,14 +892,22 @@ impl Inner {
                     model,
                     provider,
                     variant: selection.model.as_ref().and_then(|model| model.variant.clone()),
+                    server: None,
                     limit: tui.local.limit_label(),
                 }
             }
             _ => Display::default(),
         };
         let display = match mode {
-            Mode::Shell => Display { agent: Some("Shell".into()), ..display },
-            Mode::Normal => display,
+            Mode::Shell => {
+                let agent = match crate::servers::shown_label(tui) {
+                    Some(server) if !tui.servers.local() => format!("Shell · {server}"),
+                    _ => "Shell".into(),
+                };
+                Display { agent: Some(agent), ..display }
+            }
+            Mode::Normal if self.shows_location() => display,
+            Mode::Normal => Display { server: crate::servers::shown_label(tui), ..display },
         };
         // Tinting produces an opaque border, even when the source token has alpha.
         let border =

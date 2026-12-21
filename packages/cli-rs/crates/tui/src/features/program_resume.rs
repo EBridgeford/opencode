@@ -6,6 +6,10 @@ use crate::prelude::*;
 
 /// Reports the command for the route on screen, unless the terminal already has it.
 pub fn sync(tui: &Tui) {
+    // The launch server reopens the command, and it has no id for another server's session.
+    if tui.servers.active() != 0 {
+        return;
+    }
     let args = &tui.startup.args;
     let (Some(cwd), Some(argv)) = (&args.cwd, argv(args, &super::epilogue::cli_name(), &tui.route())) else { return };
     if *tui.resume.borrow() == argv {

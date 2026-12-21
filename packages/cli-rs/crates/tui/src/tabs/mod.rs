@@ -613,7 +613,7 @@ fn remove(tui: &Tui, session: &str, navigate: bool) {
     crate::features::release::freed(&tui.app);
     // A closed tab keeps its drafts while it can be reopened. After the navigation, whose closing prompt saves one.
     if !tabs.closed.borrow().iter().any(|entry| entry.tab.session_id == target) {
-        family.iter().for_each(|id| tui.prompt.drafts.remove(&SessionID::from(id.as_str())));
+        family.iter().for_each(|id| tui.prompt.drafts.remove(tui.servers.active(), &SessionID::from(id.as_str())));
     }
     changed(tui);
 }
@@ -675,7 +675,8 @@ pub fn close(tui: &Tui, session: Option<&str>) {
         for entry in forgotten.iter().filter(|entry| !open.iter().any(|tab| tab.session_id == entry.tab.session_id)) {
             let root = SessionID::from(entry.tab.session_id.as_str());
             let family = tui.data.read(|state| state.family(&root).to_vec());
-            family.iter().chain([&root]).for_each(|id| tui.prompt.drafts.remove(id));
+            let server = tui.servers.active();
+            family.iter().chain([&root]).for_each(|id| tui.prompt.drafts.remove(server, id));
         }
     }
     remove(tui, &target, true);

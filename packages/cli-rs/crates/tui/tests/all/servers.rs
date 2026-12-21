@@ -12,6 +12,8 @@ use opencode_api::memory::Memory;
 use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 use opencode_local::servers::Saved;
 use opencode_local::storage::Storage;
+use opencode_tui::dialogs::working_directory;
+use opencode_tui::features::epilogue;
 use opencode_tui::servers::{Server, Status};
 use opencode_tui::{Args, Deps, Route};
 use opentui::testing::TestApp;
@@ -519,6 +521,8 @@ struct Kit {
     harness: Harness,
     ready: Arc<AtomicBool>,
     home: opencode_util::temp::TempDir,
+    /// Beta's event stream: events sent here reach beta while it is parked or active.
+    beta_events: Memory,
 }
 
 deref_harness!(Kit);
@@ -540,6 +544,7 @@ fn mount_kit(setup: Setup) -> Kit {
     let ready = Arc::new(AtomicBool::new(!setup.beta_offline));
     let alpha = Served::new(alpha_fake(setup.hostname));
     let beta = Served::new(beta_fake(setup.beta_signed_out, Arc::clone(&ready)));
+    let beta_events = beta.events.clone();
     let hosts: Arc<dyn Transport> = Arc::new(Hosts(vec![
         host("opencode.local", alpha),
         host("beta.local", beta),
@@ -565,7 +570,7 @@ fn mount_kit(setup: Setup) -> Kit {
     let saved = setup.launch_saved.then(|| Saved { url: LAUNCH_URL.into(), password: None, display_name: None });
     // The launch server is this computer's service, which is what makes it unsaved local.
     let args = Args { local: true, flags: setup.flag.then(|| "servers".to_owned()), saved, ..Args::default() };
-    let kit = Kit { harness: support::mount_on(TestApp::new(100, 34), deps, args), ready, home };
+    let kit = Kit { harness: support::mount_on(TestApp::new(100, 34), deps, args), ready, home, beta_events };
     kit.wait("beta never settled", || !matches!(kit.tui.servers.status(1), Status::Connecting));
     kit
 }
@@ -1118,4 +1123,112 @@ fn flag_off_shows_no_label_on_the_location() {
     let screen = kit.wait_for("/alpha");
     assert!(screen.lines().any(|line| line.contains("/alpha") && !line.contains('·')), "{screen}");
     assert!(!screen.contains("work-mbp"), "{screen}");
+}
+
+/// The text of the prompt on screen, when one is mounted.
+fn typed(kit: &Kit) -> Option<String> {
+    kit.tui.textarea.borrow().as_ref().map(|textarea| textarea.text())
+}
+
+/// Opens the open dialog and picks the session `title` of the server at index `server`, and waits until it is active.
+/// `other` is the other server's running session, which the filter must hide before Enter picks the row.
+fn open_session(kit: &Kit, title: &str, other: &str, server: usize, session_id: &str) {
+    kit.app.press("ctrl+o");
+    kit.wait_for(title);
+    kit.app.type_text(title);
+    kit.wait_gone(other);
+    kit.app.press("return");
+    kit.wait("the session never became active", || {
+        kit.tui.servers.active() == server
+            && matches!(kit.tui.route().as_ref(), Route::Session { id } if id.0 == session_id)
+    });
+}
+
+/// A permission on a parked server alerts with its label and its session's title, and marks its tab with `!`. The
+/// alert does not switch to the server.
+#[test]
+fn a_parked_servers_permission_alerts_by_label_and_marks_its_tab() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.beta_events.emit(&json!({
+        "id": "evt_beta_asked", "created": 1, "type": "permission.asked",
+        "data": { "id": "per_beta", "sessionID": "ses_beta", "action": "shell", "resources": ["ls -la"], "save": [] },
+    }));
+    kit.wait_for("Team lab: Beta work");
+    assert_eq!(kit.tui.servers.active(), 0);
+    kit.app.press("ctrl+o");
+    let screen = kit.wait_for_all(&["All", "Team lab", "Alpha work"]);
+    assert!(tab_row(&screen).contains('!'), "{screen}");
+    assert_eq!(kit.tui.servers.active(), 0);
+}
+
+/// Each server keeps its own home draft, and a draft comes back on the server it was typed on.
+#[test]
+fn a_home_draft_stays_with_its_server() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.app.type_text("alpha draft");
+    kit.wait("the alpha draft never showed", || typed(&kit).as_deref() == Some("alpha draft"));
+    open_session(&kit, "Beta work", "Alpha running", 1, "ses_beta");
+    kit.tui.navigate(Route::Home);
+    kit.wait("beta's home prompt never mounted", || typed(&kit).is_some());
+    assert_eq!(typed(&kit).as_deref(), Some(""), "beta's home shows alpha's draft");
+    kit.app.type_text("beta draft");
+    kit.wait("the beta draft never showed", || typed(&kit).as_deref() == Some("beta draft"));
+    open_session(&kit, "Alpha work", "Beta running", 0, "ses_alpha");
+    kit.tui.navigate(Route::Home);
+    kit.wait("alpha's home draft did not come back", || typed(&kit).as_deref() == Some("alpha draft"));
+}
+
+/// The session prompt's meta line ends with the active server's label when that server is remote. The launch server's
+/// prompt names no server.
+#[test]
+fn the_session_prompt_names_a_remote_active_server() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    open_session(&kit, "Alpha work", "Beta running", 0, "ses_alpha");
+    let local = kit.app.text();
+    assert!(!local.lines().any(|line| line.contains("· Team lab")), "{local}");
+    open_session(&kit, "Beta work", "Alpha running", 1, "ses_beta");
+    let remote = kit.wait_for("· Team lab");
+    assert!(remote.lines().any(|line| line.contains("· Team lab")), "{remote}");
+}
+
+/// `/cd ~` on a remote server is refused, since `~` is this computer's home. The session does not move.
+#[test]
+fn cd_home_is_refused_on_a_remote_server() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    open_session(&kit, "Beta work", "Alpha running", 1, "ses_beta");
+    kit.app.type_text("/cd ~");
+    kit.app.press("escape");
+    kit.app.press("return");
+    kit.wait_for("Use a full path: ~ is this computer's home");
+    assert_eq!(kit.tui.servers.active(), 1);
+    assert!(matches!(kit.tui.route().as_ref(), Route::Session { id } if id.0 == "ses_beta"));
+}
+
+/// The epilogue continues a session only on the launch server, which can reopen it. Another server's session has no
+/// id there, so it gets no `Continue` row.
+#[test]
+fn the_epilogue_continues_only_a_launch_server_session() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    kit.tui.navigate(support::session_route("ses_alpha"));
+    let local = epilogue::text(&kit.tui).unwrap_or_default();
+    assert!(local.contains("Continue"), "{local}");
+    open_session(&kit, "Beta work", "Alpha running", 1, "ses_beta");
+    let remote = epilogue::text(&kit.tui).unwrap_or_default();
+    assert!(remote.contains("Session") && !remote.contains("Continue"), "{remote}");
+}
+
+/// The working-directory menu offers `Reveal folder` on this computer only. A remote server's folder is on another
+/// machine, so the menu cannot open it here.
+#[test]
+fn the_working_directory_menu_reveals_a_folder_on_this_computer_only() {
+    let kit = mount_kit(Setup { beta_name: Some("Team lab"), flag: true, ..Setup::default() });
+    working_directory::show(&kit.tui, "/alpha");
+    let local = kit.wait_for("Reveal folder");
+    assert!(local.contains("Copy path"), "{local}");
+    kit.app.press("escape");
+    kit.wait_gone("Working directory");
+    open_session(&kit, "Beta work", "Alpha running", 1, "ses_beta");
+    working_directory::show(&kit.tui, "/beta");
+    let remote = kit.wait_for("Copy path");
+    assert!(!remote.contains("Reveal folder"), "{remote}");
 }

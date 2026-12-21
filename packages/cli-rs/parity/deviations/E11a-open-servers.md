@@ -24,6 +24,7 @@ offline or signed out (401 or 403, not retried). Choosing another server's sessi
 in place. With no other saved server the dialog is unchanged.
 While more than one server is listed, the home location line and the session sidebar footer start with the current
 server's label and " · ", as in `Laptop · ~/code/website:main`; only the path is shortened to fit.
+What else changes with several servers listed (alerts, drafts, labels, the banner, `~`) is in E11b.
 
 **Reason.** Desktop already works with several servers; this brings the same to the native TUI. It stays behind the
 flag, so the TypeScript TUI's single-server behavior is the default until it is ready.

@@ -163,7 +163,10 @@ fn deleting_the_open_tab_selects_another_without_a_toast() {
     assert!(moved, "{:?}", h.tui.route());
     assert_eq!(h.ids(), ["ses_a"]);
     assert!(!h.app.text().contains("was deleted"), "{}", h.app.text());
-    assert!(h.tui.prompt.drafts.take(Some(&SessionID::from("ses_b"))).is_none(), "the deleted session kept its draft");
+    assert!(
+        h.tui.prompt.drafts.take(0, Some(&SessionID::from("ses_b"))).is_none(),
+        "the deleted session kept its draft"
+    );
 }
 
 #[test]

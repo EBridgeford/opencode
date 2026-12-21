@@ -32,6 +32,16 @@ pub fn project(tui: &Tui, prompt: &Inner) -> Option<String> {
         .read(|state| state.location(None).and_then(|data| data.info.as_ref()).map(|info| info.project.id.0.clone()))
 }
 
+/// The active server's label when `input` is `~` or `~/…` and would name a remote server's home: several servers are
+/// listed and the active one is remote. This machine's home is not that home, so `~` is not expanded.
+pub fn foreign_home(tui: &Tui, input: &str) -> Option<String> {
+    let home = input == "~" || input.starts_with("~/");
+    if !home || tui.servers.local() {
+        return None;
+    }
+    crate::servers::shown_label(tui)
+}
+
 fn run(tui: &Tui, prompt: &Rc<Inner>, input: &str) {
     if input.trim().is_empty() {
         tui.toasts.show(ToastOptions::new(Variant::Error, "Directory is required"));
@@ -39,6 +49,13 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, input: &str) {
     }
     let project = project(tui, prompt);
     let value = input.trim();
+    if let Some(label) = foreign_home(tui, value) {
+        tui.toasts.show(ToastOptions::new(
+            Variant::Error,
+            format!("Use a full path: ~ is this computer's home, not {label}'s."),
+        ));
+        return;
+    }
     let home = opencode_local::paths::home();
     let expanded = match value {
         "~" => home.clone(),

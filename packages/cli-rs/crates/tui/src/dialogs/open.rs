@@ -979,12 +979,24 @@ fn machine_tabs(tui: &Tui) -> Vec<Option<usize>> {
 }
 
 /// The status glyph and colour a machine tab shows before its label. A connected server shows none.
+/// A connected parked server shows its sessions' attention in the session rows' colour.
 fn machine_mark(tui: &Tui, theme: &Theme, machine: Option<usize>) -> Option<(&'static str, Color)> {
     let server = machine?;
     match tui.servers.status(server) {
-        Status::Connected => None,
+        Status::Connected => parked_attention(tui, server).map(|mark| (mark, theme.text.feedback.warning.base)),
         status => Some(status_mark(theme, &status)),
     }
+}
+
+/// `!` while a session of the parked `server` waits on a permission, else `?` for a question.
+fn parked_attention(tui: &Tui, server: usize) -> Option<&'static str> {
+    if server == tui.servers.active() {
+        return None;
+    }
+    let data = tui.servers.store(server)?;
+    let mark = data.read(|state| state.sessions().into_iter().filter_map(|info| attention(state, &info.id)).min())?;
+    // `!` sorts before `?`, so a permission wins.
+    Some(if mark == '!' { "!" } else { "?" })
 }
 
 /// The label each tab shows in `room` cells, where `fixed` is each tab's width besides its label. When the tabs fit,

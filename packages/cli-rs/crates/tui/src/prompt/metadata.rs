@@ -149,6 +149,9 @@ pub struct Display {
     pub model: String,
     pub provider: String,
     pub variant: Option<String>,
+    /// The active server's label, shown after the variant. Set only when several servers are listed and the prompt is
+    /// in a session.
+    pub server: Option<String>,
     /// Remaining workspace allowance and its warning severity for the selected model.
     pub limit: Option<(String, bool)>,
 }
@@ -204,6 +207,10 @@ impl Row {
                         spans.extend([gap(), "·".fg(theme.text.muted), gap()]);
                         spans.push(variant.fg(theme.text.feedback.warning.base).bold());
                     }
+                    if let Some(server) = layout.server {
+                        spans.extend([gap(), "·".fg(theme.text.muted), gap()]);
+                        spans.push(server.fg(theme.text.muted));
+                    }
                     if let Some((limit, danger)) = layout.limit {
                         let color = if danger { theme.text.feedback.error.base } else { theme.text.muted };
                         spans.extend([gap(), gap(), limit.fg(color)]);
@@ -231,6 +238,7 @@ fn layout(width: usize, terminal_width: u16, display: &Display) -> Display {
     }
     let prefix = agent.as_ref().map_or(0, |agent| format!("{agent} · ").width());
     let suffix = display.variant.as_ref().map_or(0, |variant| format!(" · {variant}").width())
+        + display.server.as_ref().map_or(0, |server| format!(" · {server}").width())
         + display.limit.as_ref().map_or(0, |(limit, _)| format!("  {limit}").width());
     Display {
         agent,
@@ -238,6 +246,7 @@ fn layout(width: usize, terminal_width: u16, display: &Display) -> Display {
         model: truncate(&display.model, width.saturating_sub(prefix + suffix).max(9)),
         provider: String::new(),
         variant: display.variant.clone(),
+        server: display.server.clone(),
         limit: display.limit.clone(),
     }
 }
@@ -262,6 +271,10 @@ fn flat(layout: &Display) -> String {
     if let Some(variant) = &layout.variant {
         parts.push("·");
         parts.push(variant);
+    }
+    if let Some(server) = &layout.server {
+        parts.push("·");
+        parts.push(server);
     }
     let mut text = parts.join(" ");
     if let Some((limit, _)) = &layout.limit {
@@ -296,6 +309,7 @@ mod tests {
             model: model.into(),
             provider: provider.into(),
             variant: variant.map(str::to_owned),
+            server: None,
             limit: None,
         }
     }

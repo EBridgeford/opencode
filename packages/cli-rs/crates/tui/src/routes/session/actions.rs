@@ -474,8 +474,10 @@ pub(crate) fn append_prompt(tui: &Tui, session: &SessionID, prompt: Value, redoa
     }
     let drafts = &tui.prompt.drafts;
     let mounted = tui.prompt.current.borrow().upgrade().filter(|inner| inner.session.as_ref() == Some(session));
-    let before =
-        mounted.as_ref().map(|inner| inner.snapshot()).or_else(|| drafts.take(Some(session)).map(|d| d.prompt));
+    let before = mounted
+        .as_ref()
+        .map(|inner| inner.snapshot())
+        .or_else(|| drafts.take(tui.servers.active(), Some(session)).map(|d| d.prompt));
     let text = before.as_ref().and_then(|draft| draft["text"].as_str()).unwrap_or_default();
     if redoable {
         drafts.record(session, text, prompt["text"].as_str().unwrap_or_default());
@@ -489,7 +491,7 @@ pub(crate) fn append_prompt(tui: &Tui, session: &SessionID, prompt: Value, redoa
         inner.restore(prompt);
         inner.textarea.set_cursor_offset(inner.text_end());
     } else {
-        drafts.save(Some(session), Draft { prompt, cursor: u32::MAX });
+        drafts.save(tui.servers.active(), Some(session), Draft { prompt, cursor: u32::MAX });
     }
 }
 

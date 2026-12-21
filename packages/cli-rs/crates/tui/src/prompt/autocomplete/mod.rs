@@ -725,6 +725,16 @@ impl State {
         });
         let location = Some(LocationQueryInput { directory: Some(search.directory.clone()) });
         if search.mode == Mode::Directory {
+            if cd::foreign_home(tui, &search.query).is_some() {
+                finish(Some(Results {
+                    mode: Some(Mode::Directory),
+                    query: search.query.clone(),
+                    resolved: true,
+                    directory: search.directory.clone(),
+                    ..Results::default()
+                }));
+                return;
+            }
             let listing = parse::directory_search(Flavor::NATIVE, &search.query, &search.directory, &home());
             let input = FileListInput { location, path: Some(listing.directory.clone()) };
             let (query, directory) = (search.query.clone(), search.directory.clone());
@@ -1428,13 +1438,16 @@ fn directory_items(
 
 fn recent_items(tui: &Tui, prompt: &Inner, width: usize) -> Vec<Item> {
     let Some(project) = cd::project(tui, prompt) else { return Vec::new() };
-    let home = home();
+    let home = crate::servers::shown_label(tui).filter(|_| !tui.servers.local()).is_none().then(home);
     tui.prompt
         .complete
         .recents(&project)
         .into_iter()
         .map(|directory| {
-            let value = parse::directory_recent_value(Flavor::NATIVE, &directory, &home);
+            let value = match &home {
+                Some(home) => parse::directory_recent_value(Flavor::NATIVE, &directory, home),
+                None => directory.clone(),
+            };
             Item {
                 value: Some(value.clone()),
                 description: Some("recent".to_owned()),

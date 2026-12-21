@@ -10,6 +10,9 @@ use crate::prelude::*;
 const MIGRATION_POLL: Duration = Duration::from_millis(1000);
 /// The server answers 503 while it boots, so consecutive transient failures are retried for about 30 polls.
 const MIGRATION_RETRIES: u32 = 30;
+/// Where the reconnecting overlay sits with several servers: above the plugin overlays (2500), below the dialog host
+/// (3000), so a dialog such as ctrl+O stays visible and usable over a lost server.
+const BELOW_DIALOGS: i32 = 2900;
 
 #[derive(Default)]
 pub struct Overlays {
@@ -49,11 +52,7 @@ pub fn connection_changed(tui: &Tui, state: &State) {
         crate::features::quick_switch::read_pins(tui);
     }
     if connected {
-        if let Some(view) = overlays.reconnecting.take() {
-            view.detach();
-            crate::frame::ring::layered(tui);
-            tui.app.request_redraw();
-        }
+        hide_reconnecting(tui);
         return;
     }
     overlays.connected.set(false);
@@ -75,20 +74,32 @@ pub fn connection_changed(tui: &Tui, state: &State) {
     )));
 }
 
+/// Detaches the reconnecting overlay if it shows. A server switch calls it, so the overlay the timer shows next
+/// names the active server.
+pub(crate) fn hide_reconnecting(tui: &Tui) {
+    if let Some(view) = tui.overlays.reconnecting.take() {
+        view.detach();
+        crate::frame::ring::layered(tui);
+        tui.app.request_redraw();
+    }
+}
+
 fn reconnecting(tui: &Tui) -> View {
     let app = &tui.app;
     let theme = tui.page();
-    let managed = tui.startup.args.managed;
+    let managed = tui.startup.args.managed && tui.servers.active() == 0;
+    let server = crate::servers::shown_label(tui);
     let spinner = Spinner::new(app).color(theme.text.base).label(if managed {
         "Restarting service…"
     } else {
         "Connection lost…"
     });
-    let note = Text::new(
-        app,
-        if managed { "Your session will resume automatically." } else { "Reconnecting to the server automatically." },
-    )
-    .fg(theme.text.muted);
+    let note = match (managed, &server) {
+        (true, _) => "Your session will resume automatically.".to_owned(),
+        (false, Some(label)) => format!("Reconnecting to {label} automatically."),
+        (false, None) => "Reconnecting to the server automatically.".to_owned(),
+    };
+    let note = Text::new(app, note).fg(theme.text.muted);
     let panel = View::new(app)
         .column()
         .width(48)
@@ -99,9 +110,10 @@ fn reconnecting(tui: &Tui) -> View {
         .gap(1)
         .child(&spinner)
         .child(&note);
+    let z_index = if server.is_some() { BELOW_DIALOGS } else { 10_000 };
     View::new(app)
         .absolute()
-        .z_index(10_000)
+        .z_index(z_index)
         .position(Edge::Top, 0)
         .position(Edge::Right, 0)
         .position(Edge::Bottom, 0)

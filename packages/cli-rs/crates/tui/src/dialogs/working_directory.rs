@@ -19,7 +19,9 @@ pub fn install(tui: &Rc<Tui>) {
 
 /// `openMenu`: does nothing while text is selected, so finishing a drag over the location does not open it.
 pub fn show(tui: &Tui, directory: &str) {
-    path_menu(tui, "Working directory", directory, Some(directory), true);
+    // With several servers, a remote active server's folder is on another machine, so it cannot be opened here.
+    let local = tui.servers.local() || crate::servers::shown_label(tui).is_none();
+    path_menu(tui, "Working directory", directory, local.then_some(directory), true);
 }
 
 /// `usePathActions`' menu: copy `path`, open `folder` in the system file manager when this machine has it, and move

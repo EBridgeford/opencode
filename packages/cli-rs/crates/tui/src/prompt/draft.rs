@@ -1,4 +1,4 @@
-//! Preserve the in-progress prompt for each session and for home across navigation.
+//! Preserve the in-progress prompt for each session and for home, per server, across navigation.
 
 use opencode_tui_ui::prompt_input::parse::measure;
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,7 +13,8 @@ pub struct Draft {
 
 #[derive(Default)]
 pub struct Drafts {
-    by_tab: RefCell<HashMap<Option<SessionID>, Draft>>,
+    /// Keyed by server index, then session (`None` is home): a server's home draft is not another server's.
+    by_tab: RefCell<HashMap<(usize, Option<SessionID>), Draft>>,
     restored: RefCell<HashMap<SessionID, Vec<Restored>>>,
 }
 
@@ -23,12 +24,12 @@ struct Restored {
 }
 
 impl Drafts {
-    pub fn take(&self, session: Option<&SessionID>) -> Option<Draft> {
-        self.by_tab.borrow_mut().remove(&session.cloned())
+    pub fn take(&self, server: usize, session: Option<&SessionID>) -> Option<Draft> {
+        self.by_tab.borrow_mut().remove(&(server, session.cloned()))
     }
 
-    pub fn save(&self, session: Option<&SessionID>, draft: Draft) {
-        self.by_tab.borrow_mut().insert(session.cloned(), draft);
+    pub fn save(&self, server: usize, session: Option<&SessionID>, draft: Draft) {
+        self.by_tab.borrow_mut().insert((server, session.cloned()), draft);
     }
 
     pub(crate) fn record(&self, session: &SessionID, before: &str, text: &str) {
@@ -47,8 +48,8 @@ impl Drafts {
     }
 
     /// Drops everything kept for a session no tab can show again, pasted images included.
-    pub(crate) fn remove(&self, session: &SessionID) {
-        self.by_tab.borrow_mut().remove(&Some(session.clone()));
+    pub(crate) fn remove(&self, server: usize, session: &SessionID) {
+        self.by_tab.borrow_mut().remove(&(server, Some(session.clone())));
         self.forget(session);
     }
 
@@ -66,7 +67,7 @@ impl Drafts {
                 inner.restore(prompt);
                 inner.textarea.set_cursor_offset(inner.text_end());
             }
-        } else if let Some(draft) = self.by_tab.borrow_mut().get_mut(&Some(session.clone())) {
+        } else if let Some(draft) = self.by_tab.borrow_mut().get_mut(&(tui.servers.active(), Some(session.clone()))) {
             for entry in entries.iter().rev() {
                 entry.remove(&tui.app, &mut draft.prompt);
             }

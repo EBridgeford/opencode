@@ -10,11 +10,14 @@ use std::sync::Arc;
 use opencode_api::client::{Auth, Client};
 use opencode_api::error::Error;
 use opencode_api::events::{self, Connection};
-use opencode_api::generated::LocationGetInput;
+use opencode_api::generated::{LocationGetInput, V2Event};
+use opencode_api::kinds::EventKinds;
 use opencode_api::transport::Transport;
-use opencode_store::{Data, Dirty, Options};
+use opencode_plugin::abi::{Attention, SoundName};
+use opencode_store::{Data, Dirty, Listening, Options};
 
 use crate::local::Local;
+use crate::plugins::notifications::{self, Sessions};
 use crate::prelude::*;
 
 /// A server the TUI is connected to: the constructor input, moved into its slot.
@@ -72,6 +75,10 @@ struct Slot {
     removed: Cell<bool>,
     /// Counts the directory reads; a read or timer that is not the latest one does nothing.
     attempt: Cell<u32>,
+    /// Its alerts while it is parked, and the listening that feeds them.
+    parked: RefCell<Parked>,
+    /// It dropped while parked, so its reconnection is told once.
+    disconnected: Cell<bool>,
 }
 
 impl Slot {
@@ -91,6 +98,8 @@ impl Slot {
             due: Cell::new(false),
             removed: Cell::new(false),
             attempt: Cell::new(0),
+            parked: RefCell::default(),
+            disconnected: Cell::new(false),
         }
     }
 
@@ -332,6 +341,7 @@ fn checkout(tui: &Tui, server: usize, directory: String) {
         true => crate::app::connect(tui, server, &data),
         false => *slot.status.borrow_mut() = Status::Connected,
     }
+    slot.parked.borrow_mut().park(&data);
     let _ = slot.checkout.set(Checkout { data, directory, local: OnceCell::new() });
     info(tui, server);
 }
@@ -396,10 +406,23 @@ pub(crate) fn status_changed(tui: &Tui, server: usize, state: &events::State) {
         _ if state.error.is_some() => Status::Offline,
         _ => Status::Connecting,
     };
-    *tui.servers.slot(server).status.borrow_mut() = status;
+    let slot = tui.servers.slot(server);
+    let lost = matches!((&*slot.status.borrow(), &status), (Status::Connected, Status::Offline));
+    let regained = matches!(status, Status::Connected);
+    *slot.status.borrow_mut() = status;
+    let reconnected = regained && slot.disconnected.replace(false);
     if server == tui.servers.active() {
         crate::features::overlays::connection_changed(tui, state);
         return;
+    }
+    if !slot.removed.get() {
+        if lost {
+            slot.disconnected.set(true);
+            tui.toasts.show(ToastOptions::new(Variant::Warning, format!("{} disconnected", tui.servers.label(server))));
+        }
+        if reconnected {
+            tui.toasts.show(ToastOptions::new(Variant::Info, format!("{} reconnected", tui.servers.label(server))));
+        }
     }
     changed();
 }
@@ -417,8 +440,89 @@ pub(crate) fn parked_changed(tui: &Tui, server: usize) {
         }
         let Some(checkout) = slot.checkout.get() else { return };
         checkout.data.take_changes(&mut Dirty::default());
+        parked(&tui, server, &checkout.data, &slot.parked);
         changed();
     }));
+}
+
+/// A parked server's alerts: its tracker, and the listening that keeps its store's signals coming while it is parked.
+#[derive(Default)]
+pub(crate) struct Parked {
+    tracker: notifications::Tracker,
+    listening: Option<Listening>,
+}
+
+impl Parked {
+    pub(crate) fn park(&mut self, data: &Data) {
+        self.listening = Some(data.listen(EventKinds::named(notifications::EVENTS)));
+    }
+
+    pub(crate) fn unpark(&mut self) {
+        self.listening = None;
+    }
+}
+
+/// Runs the signals a parked server's store took through its tracker. Its attention goes out as the active server's
+/// does; a toast names the server and opens the session. A session the store does not have is read first.
+pub(crate) fn parked(tui: &Tui, server: usize, data: &Data, cell: &RefCell<Parked>) {
+    let mut events = Vec::new();
+    data.take_signals(&mut events);
+    let alerts: Vec<(Attention, Option<&str>)> = data.read(|state| {
+        let mut parked = cell.borrow_mut();
+        events
+            .iter()
+            .flat_map(|event| {
+                let session = session_of(event);
+                parked.tracker.event(event, state).into_iter().filter_map(move |action| match action {
+                    notifications::Action::Notify(attention) => Some((attention, session)),
+                    notifications::Action::Toast { .. } => None,
+                })
+            })
+            .collect()
+    });
+    for (attention, session) in alerts {
+        crate::plugins::host::show_attention(tui, &attention);
+        let Some(session) = session else { continue };
+        if data.read(|state| state.session(session).is_some()) {
+            toast(tui, server, data, &attention, session);
+            continue;
+        }
+        let (store, session) = (data.clone(), session.to_owned());
+        tui.app.spawn(
+            data.session_sync(&SessionID::from(session.as_str()), false),
+            bind!(tui, |tui, _, _| toast(&tui, server, &store, &attention, &session)),
+        );
+    }
+}
+
+/// Shows a parked alert's toast, which names the server and opens the session. A subagent's alert has none.
+fn toast(tui: &Tui, server: usize, data: &Data, attention: &Attention, session: &str) {
+    let (title, subagent) = data.read(|state| (state.title(session), state.parent(session).is_some()));
+    if subagent {
+        return;
+    }
+    let variant = match attention.sound.as_ref().map(|sound| sound.name) {
+        Some(SoundName::Error) => Variant::Error,
+        Some(SoundName::Permission | SoundName::Question) => Variant::Warning,
+        _ => Variant::Info,
+    };
+    let route = Route::Session { id: SessionID::from(session) };
+    let title = format!("{}: {}", tui.servers.label(server), title.unwrap_or_else(|| "Session".to_owned()));
+    let weak = tui.weak();
+    let open = bind!(weak, |tui| crate::servers::switch(&tui, server, route.clone()));
+    tui.toasts.show(ToastOptions::new(variant, attention.message.clone()).title(title).action("Open", open));
+}
+
+/// The session an event that alerts is about.
+fn session_of(event: &V2Event) -> Option<&str> {
+    match event {
+        V2Event::FormCreated(event) => Some(&event.data.form.session_id),
+        V2Event::PermissionAsked(event) => Some(&event.data.session_id.0),
+        V2Event::SessionExecutionSucceeded(event) => Some(&event.data.session_id.0),
+        V2Event::SessionExecutionInterrupted(event) => Some(&event.data.session_id.0),
+        V2Event::SessionExecutionFailed(event) => Some(&event.data.session_id.0),
+        _ => None,
+    }
 }
 
 /// Opens `route` on `server`, which becomes the active server; the one before stays connected, parked.
@@ -433,7 +537,11 @@ pub(crate) fn switch(tui: &Tui, server: usize, route: Route) {
     };
     tui.dialogs.clear();
     tui.tabs.flush();
+    let old = tui.servers.active();
+    tui.servers.slot(old).parked.borrow_mut().park(&tui.data);
+    parked_changed(tui, old);
     tui.servers.active.set(server);
+    slot.parked.borrow_mut().unpark();
     tui.media.checks.borrow_mut().clear();
     checkout.local.get_or_init(|| {
         let files = tui.state_dir().map(|state| crate::local::Files { state, storage: tui.storage() });
@@ -447,6 +555,7 @@ pub(crate) fn switch(tui: &Tui, server: usize, route: Route) {
     crate::tabs::server_switched(tui);
     crate::terminal::server_switched(tui);
     tui.pending_actions.borrow_mut().clear();
+    crate::features::overlays::hide_reconnecting(tui);
     if let Some(watch) = tui.servers.connection_watch() {
         crate::features::overlays::connection_changed(tui, &watch.borrow());
     }
@@ -482,6 +591,7 @@ pub(crate) fn remove(tui: &Tui, server: usize) {
         return;
     }
     slot.removed.set(true);
+    slot.parked.borrow_mut().unpark();
     slot.attempt.set(slot.attempt.get() + 1);
     *slot.connection.borrow_mut() = None;
     changed();

@@ -153,7 +153,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 // Preserve text typed during worktree creation as the home draft.
                 let mut draft = prompt.snapshot();
                 draft["text"] = Value::String(typed);
-                tui.prompt.drafts.save(None, Draft { prompt: draft, cursor: u32::MAX });
+                tui.prompt.drafts.save(prompt.server, None, Draft { prompt: draft, cursor: u32::MAX });
             }
             prompt.restore(pending);
             prompt.textarea.set_cursor_offset(prompt.text_end());
@@ -223,6 +223,7 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
         tui: tui.weak(),
         prompt: prompt.this.clone(),
         session: created.then(|| target.clone()),
+        server: prompt.server,
         startup_id,
         entry,
     };
@@ -382,6 +383,7 @@ struct Failure {
     tui: std::rc::Weak<Tui>,
     prompt: std::rc::Weak<Inner>,
     session: Option<SessionID>,
+    server: usize,
     startup_id: Option<SessionID>,
     entry: Value,
 }
@@ -406,9 +408,13 @@ impl Failure {
         let typed = active.as_ref().map(|inner| inner.snapshot()).filter(|prompt| prompt["text"] != "");
         let draft = match typed {
             Some(prompt) => Draft { prompt, cursor: u32::MAX },
-            None => tui.prompt.drafts.take(Some(&session)).unwrap_or(Draft { prompt: self.entry, cursor: u32::MAX }),
+            None => tui
+                .prompt
+                .drafts
+                .take(self.server, Some(&session))
+                .unwrap_or(Draft { prompt: self.entry, cursor: u32::MAX }),
         };
-        tui.prompt.drafts.save(None, draft);
+        tui.prompt.drafts.save(self.server, None, draft);
         if let Some(active) = active {
             active.reset();
         }
